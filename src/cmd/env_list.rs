@@ -247,6 +247,17 @@ const VARS: &[(&str, &str, bool)] = &[
         "1 = minimal-code prompt clause (A/B'd net-negative; off by default)",
         false,
     ),
+    // Subagents (src/agent/subagent.rs).
+    (
+        "SIRBONE_NO_SUBAGENTS",
+        "set = disable the `agent` tool (subagent delegation); also config `subagent.enabled: false`",
+        false,
+    ),
+    (
+        "SIRBONE_SUBAGENT_MODEL",
+        "model id the subagents run on (else config `subagent.model`, else the main model)",
+        false,
+    ),
 ];
 
 use super::mask;

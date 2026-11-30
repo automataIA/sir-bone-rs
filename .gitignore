@@ -16,13 +16,17 @@ editors/vscode/*.vsix
 .DS_Store
 Thumbs.db
 
-# Environment & secrets
+# Environment & secrets — any .env variant (.env.local, .env.bak-*, …) is
+# untrackable; only the .env.example template is whitelisted back.
 .env
-.env.local
-.env.*.local
+.env.*
+!.env.example
 
 # Logs
 *.log
+
+# Local helper scripts (install, auth checks) stay out of the repo.
+scripts/
 
 # Project scratch / lab-output directories
 docs/
