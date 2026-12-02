@@ -28,6 +28,11 @@ const VARS: &[(&str, &str, bool)] = &[
         false,
     ),
     (
+        "TYPESAFE_API_KEY",
+        "Typesafe API key for the experimental Jev loop detector",
+        true,
+    ),
+    (
         "SIRBONE_CODEX",
         "1 = use ChatGPT Plus/Pro via Sir Bone's own OAuth login (`sirbone login --codex`)",
         false,
@@ -62,6 +67,11 @@ const VARS: &[(&str, &str, bool)] = &[
     (
         "SIRBONE_MAX_STEPS",
         "Safety cap on LLM turns per run (AFK bound; unset = no cap)",
+        false,
+    ),
+    (
+        "SIRBONE_JEV_LOOPS",
+        "1 = enable experimental Jev loop detection (requires TYPESAFE_API_KEY)",
         false,
     ),
     (

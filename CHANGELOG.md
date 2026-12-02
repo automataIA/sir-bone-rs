@@ -11,6 +11,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **VS Code Settings panel groups skills by the folder they come from.** The
+  Skills list is split into sections — Global — ~/.sirbone/skills, Global —
+  ~/.agents/skills (compat), Project — .sirbone/skills, Project —
+  .agents/skills (compat) — and only non-empty sections show. A skill present
+  in more than one root appears once, under the root that wins precedence. The
+  per-project `skills.enabled` toggles and the `/` menu are unchanged.
+
 - **A test write in a batch now states, in the transcript, that it is not
   evidence.** The agent already counted writes to test files
   (`test_file_mutations`, via the conservative `is_test_path`), but the number
@@ -338,6 +345,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Not promoted to default: it still needs the SpecBench long-session quality gate.
 
 ### Fixed
+
+- **VS Code extension missed skills in `.agents/skills` and showed `>-` as
+  their description.** The Settings panel and `/` menu scanned only
+  `~/.sirbone/skills` and `<cwd>/.sirbone/skills`; they now scan the same four
+  roots as the backend (`src/skills.rs`), in the same precedence (compat before
+  native, project over global). Block-scalar descriptions (`description: >-`,
+  `|`) are parsed like `collect_block_scalar` instead of shown literally.
 
 - **The paired scorer's gate audit voided every ungated sirbone attempt**
   (`bench/claw/score.py`, plus the doc comment it was written from in

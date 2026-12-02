@@ -67,6 +67,7 @@ pub async fn run(ctx: &mut AgentContext) -> Result<()> {
     let mut stop_retries = 0usize;
     let mut completion_retries = 0usize;
     let mut overflow_recoveries = 0usize;
+    let mut jev_detector = super::jev::LoopDetector::from_env();
     let mut state = AgentState::Idle;
     loop {
         // Count LLM turns (the Idle→run_turn transition); cap them when opted in.
@@ -222,6 +223,9 @@ pub async fn run(ctx: &mut AgentContext) -> Result<()> {
                 crate::telemetry::add(&crate::telemetry::TOOL_CALLS_EMITTED, tcs.len() as u64);
                 let next = run_tools(tcs, ctx).await?;
                 nudge_if_stuck(&mut ctx.messages);
+                if let Some(detector) = jev_detector.as_mut() {
+                    detector.nudge(&mut ctx.messages).await;
+                }
                 next
             }
         };

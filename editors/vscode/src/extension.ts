@@ -298,27 +298,58 @@ function listSessions(cwd: string): { id: string; title: string; ts: number }[] 
   return out.sort((a, b) => b.ts - a.ts);
 }
 
-// Installed skills (global + project), mirroring sirbone's scan for the / menu.
+// Installed skills (global + project), mirroring sirbone's scan (src/skills.rs) for the / menu.
+// YAML block scalar body after `description: >-` / `|`: folded joins lines with spaces
+// (blank line → \n), literal keeps \n; ends at the first less-indented line.
+function blockScalar(lines: string[], folded: boolean): [string, number] {
+  let bi = -1, n = 0;
+  const body: string[] = [];
+  for (const l of lines) {
+    if (!l.trim()) { n++; body.push(""); continue; }
+    const ind = l.length - l.trimStart().length;
+    if (bi < 0) bi = ind; else if (ind < bi) break;
+    body.push(l.slice(bi)); n++;
+  }
+  while (body.length && !body[body.length - 1]) body.pop();
+  if (!folded) return [body.join("\n"), n];
+  return [body.map((l, i) => (l ? (i && body[i - 1] ? " " : "") + l : "\n")).join(""), n];
+}
+
 function parseSkillMeta(mdPath: string): { name: string; desc: string } | null {
   try {
-    let name = "", desc = "", inFm = false;
-    for (const l of fs.readFileSync(mdPath, "utf8").split("\n").slice(0, 40)) {
-      if (l.trim() === "---") { if (!inFm) { inFm = true; continue; } else break; }
-      const nm = l.match(/^name:\s*(.+)$/); if (nm) name = nm[1].trim().replace(/^["']|["']$/g, "");
-      const dm = l.match(/^description:\s*(.+)$/); if (dm) desc = dm[1].trim().replace(/^["']|["']$/g, "");
+    const text = fs.readFileSync(mdPath, "utf8");
+    if (!text.startsWith("---")) return null;
+    const rest = text.slice(3), end = rest.indexOf("---");
+    if (end < 0) return null;
+    const lines = rest.slice(0, end).split(/\r?\n/);
+    const unq = (v: string) => v.replace(/^["']+|["']+$/g, "");
+    let name: string | undefined, desc = "";
+    for (let i = 0; i < lines.length; i++) {
+      const t = lines[i].trim();
+      if (t.startsWith("name:")) name = unq(t.slice(5).trim());
+      else if (t.startsWith("description:")) {
+        const v = t.slice(12).trim();
+        if (v[0] === ">" || v[0] === "|") { const [b, n] = blockScalar(lines.slice(i + 1), v[0] === ">"); desc = b; i += n; }
+        else desc = unq(v);
+      }
     }
-    return name ? { name, desc } : null;
+    return { name: name ?? path.basename(path.dirname(mdPath)), desc };
   } catch { return null; }
 }
 
-function scanSkillDir(dir: string, out: Map<string, { name: string; desc: string }>) {
+// Skill roots in backend precedence order (later wins name collisions): compat before
+// native, project after global. `root` names the winning root for the Settings sections.
+type SkillRoot = "global" | "global-compat" | "project" | "project-compat";
+type Skill = { name: string; desc: string; root: SkillRoot };
+
+function scanSkillDir(dir: string, root: SkillRoot, out: Map<string, Skill>) {
   let entries: fs.Dirent[] = [];
   try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
   for (const e of entries) {
     if (!e.isDirectory()) continue;
     for (const f of ["SKILL.md", "skill.md"]) {
       const p = path.join(dir, e.name, f);
-      if (fs.existsSync(p)) { const m = parseSkillMeta(p); if (m) out.set(m.name, m); break; }
+      if (fs.existsSync(p)) { const m = parseSkillMeta(p); if (m) out.set(m.name, { ...m, root }); break; }
     }
   }
 }
@@ -330,10 +361,12 @@ function enabledSkills(cwd: string): Set<string> {
   } catch { return new Set(); }
 }
 
-function listSkills(cwd: string): { name: string; desc: string; enabled: boolean }[] {
-  const out = new Map<string, { name: string; desc: string }>();
-  scanSkillDir(path.join(os.homedir(), ".sirbone", "skills"), out); // global
-  scanSkillDir(path.join(cwd, ".sirbone", "skills"), out);          // project overrides
+function listSkills(cwd: string): (Skill & { enabled: boolean })[] {
+  const out = new Map<string, Skill>();
+  scanSkillDir(path.join(os.homedir(), ".agents", "skills"), "global-compat", out);
+  scanSkillDir(path.join(os.homedir(), ".sirbone", "skills"), "global", out);
+  scanSkillDir(path.join(cwd, ".agents", "skills"), "project-compat", out);
+  scanSkillDir(path.join(cwd, ".sirbone", "skills"), "project", out);
   const en = enabledSkills(cwd);
   return [...out.values()].map((s) => ({ ...s, enabled: en.has(s.name) })).sort((a, b) => a.name.localeCompare(b.name));
 }
@@ -718,6 +751,8 @@ function getHtml(webview: vscode.Webview, a: Assets, cspNonce: string): string {
   .set-name { font-weight: 600; font-family: var(--vscode-editor-font-family); font-size: 12px; }
   .set-desc { color: var(--muted); font-size: 11px; line-height: 1.45; white-space: normal; word-break: break-word; }
   .set-empty { color: var(--muted); font-size: 11px; padding: 6px 8px; }
+  .set-group { color: var(--muted); font-size: 10px; font-weight: 600; padding: 10px 8px 2px; }
+  .set-group:first-child { padding-top: 2px; }
 
   #empty { margin: auto; text-align: center; max-width: 320px; overflow-anchor: none;
            display: flex; flex-direction: column; align-items: center; gap: 14px; color: var(--muted); }
@@ -1315,7 +1350,20 @@ function getHtml(webview: vscode.Webview, a: Assets, cspNonce: string): string {
         host.append(row);
       }
     };
-    build($('set-skills'), skillsList, 'skill', 'No skills installed (~/.sirbone/skills).');
+    const skHost = $('set-skills');
+    const roots = [['global', 'Global — ~/.sirbone/skills'], ['global-compat', 'Global — ~/.agents/skills (compat)'],
+                   ['project', 'Project — .sirbone/skills'], ['project-compat', 'Project — .agents/skills (compat)']];
+    const groups = roots.map(([r, title]) => [title, skillsList.filter((s) => s.root === r)]).filter(([, items]) => items.length);
+    if (!groups.length) build(skHost, [], 'skill', 'No skills installed (~/.sirbone/skills, ~/.agents/skills, .sirbone/skills, .agents/skills).');
+    else {
+      skHost.innerHTML = '';
+      for (const [title, items] of groups) {
+        const h = document.createElement('div'); h.className = 'set-group'; h.textContent = title;
+        const list = document.createElement('div'); list.className = 'set-list';
+        build(list, items, 'skill', '');
+        skHost.append(h, list);
+      }
+    }
     build($('set-mcp'), mcp, 'mcp', 'No MCP servers in ~/.sirbone/mcp.json.');
   };
   addEventListener('keydown', (e) => {

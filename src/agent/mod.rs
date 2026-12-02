@@ -16,6 +16,7 @@ use crate::types::{AgentState, EventTx, Message};
 
 mod compact;
 mod grounding;
+mod jev;
 mod mask;
 mod policy;
 mod state;
