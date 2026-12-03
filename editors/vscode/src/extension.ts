@@ -644,7 +644,10 @@ class JobMonitor implements vscode.Disposable {
   private disposed = false;
   private readonly cmd = vscode.commands.registerCommand("sirbone.jobs.show", () => this.show());
 
-  constructor(private readonly wake: (session: string, event: JobNotice, text: string) => void) {
+  constructor(
+    private readonly wake: (session: string, event: JobNotice, text: string) => void,
+    private readonly onRunning: (running: JobInfo[]) => void,
+  ) {
     this.item.command = "sirbone.jobs.show";
   }
 
@@ -709,6 +712,7 @@ class JobMonitor implements vscode.Disposable {
 
   private render() {
     const r = this.running;
+    this.onRunning(r);
     if (!r.length) return this.item.hide();
     if (r.length === 1) {
       const c = (r[0].command ?? "?").replace(/\s+/g, " ");
@@ -741,7 +745,11 @@ class ChatViewProvider implements vscode.WebviewViewProvider {
   private activeChild: cp.ChildProcess | null = null;
   // Temp files for images pasted into the composer, flushed into the next turn.
   private pendingImages: string[] = [];
-  readonly jobs = new JobMonitor((session, event, text) => this.wake(session, event, text));
+  readonly jobs = new JobMonitor(
+    (session, event, text) => this.wake(session, event, text),
+    // Drives the green ring on the send button.
+    (running) => this.view?.webview.postMessage({ type: "jobs", running: running.length, tip: running.map((j) => `#${j.id} ${j.command ?? "?"}`).join("\n") }),
+  );
 
   constructor(private readonly extensionUri: vscode.Uri) {}
 
@@ -1313,19 +1321,27 @@ function getHtml(webview: vscode.Webview, a: Assets, cspNonce: string): string {
          border: none; outline: none; font: inherit; font-size: 13px; line-height: 1.5;
          max-height: 140px; padding: 4px 0; }
   #inp::placeholder { color: var(--muted); }
-  #send { flex: none; width: 30px; height: 30px; border-radius: 50%; border: none; cursor: pointer;
+  #send { position: relative; flex: none; width: 30px; height: 30px; border-radius: 50%; border: none; cursor: pointer;
           background: var(--vscode-button-background); color: var(--vscode-button-foreground);
           display: grid; place-items: center; transition: opacity .15s; }
   #send:hover { opacity: .88; }
   #send svg { width: 16px; height: 16px; }
-  #send .spin { display: none; }
   #send .stop { display: none; }
-  /* Mid-run the button is a stop: an X over a spinning ring. */
-  body:has(#busy:checked) #send { position: relative; }
+  /* Mid-run the button is a stop (an X). */
   body:has(#busy:checked) #send .arrow { display: none; }
   body:has(#busy:checked) #send .stop { display: block; }
-  body:has(#busy:checked) #send .spin { display: block; position: absolute; inset: 3px; width: 24px; height: 24px;
-                                        opacity: .55; animation: spin .8s linear infinite; }
+  /* State ring around the button, one signal at a time: waiting for the
+     provider (queue/429, orange pulse) > model working (accent arc spinning) >
+     background jobs running (green pulse). Equal specificity below, so the
+     later rule wins. */
+  #send::after { content: ''; position: absolute; inset: -5px; border-radius: 50%;
+                 border: 3px solid transparent; pointer-events: none; }
+  body:has(#busy:checked) #send::after { border-color: var(--accent); border-top-color: transparent;
+                                         animation: spin .8s linear infinite; }
+  body.jobs:not(:has(#busy:checked)) #send::after { border-color: var(--ok); animation: ringpulse 1.6s ease-in-out infinite; }
+  body.waiting:has(#busy) #send::after { border-color: var(--wait); animation: ringpulse 1s ease-in-out infinite; }
+  @keyframes ringpulse { 50% { opacity: .3; } }
+  @media (prefers-reduced-motion: reduce) { #send::after { animation: none !important; } }
   /* One-line strip above the input: the message queued for after the run. */
   #queued { display: flex; align-items: center; gap: 6px; margin: 0 2px 6px; padding: 3px 8px;
             font-size: 11px; color: var(--muted); background: var(--field);
@@ -1352,10 +1368,6 @@ function getHtml(webview: vscode.Webview, a: Assets, cspNonce: string): string {
   /* Waiting LED: an LLM request queued or backing off after a rate limit. */
   #led { color: var(--wait); }
   #led[hidden] { display: none; }
-  #led .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--wait); flex: none;
-              box-shadow: 0 0 6px var(--wait); animation: ledblink 1s ease-in-out infinite; }
-  @keyframes ledblink { 50% { opacity: .2; box-shadow: none; } }
-  @media (prefers-reduced-motion: reduce) { #led .dot { animation: none; } }
   #hint { display: flex; gap: 12px; flex-wrap: wrap; font-size: 11px; color: var(--muted); padding: 6px 4px 0; }
   kbd { font-family: var(--vscode-editor-font-family); font-size: 10px; background: var(--code-bg);
         border: 1px solid var(--border); border-radius: 4px; padding: 0 4px; }
@@ -1494,7 +1506,7 @@ function getHtml(webview: vscode.Webview, a: Assets, cspNonce: string): string {
       <span class="sb" title="Permission mode — click to change"><svg class="ic"><use href="#i-shield"/></svg><button class="model-action" id="perm-mode">workspace</button></span>
       <span class="sb" title="5-hour quota window"><svg class="ic"><use href="#i-clock"/></svg><span id="quota">—</span></span>
       <button type="button" class="sb model-action activity-toggle" id="agents-toggle" aria-controls="agents-panel" aria-expanded="false" hidden><svg class="ic" aria-hidden="true"><use href="#i-agents"/></svg><span id="agent-count" role="status"></span></button>
-      <span class="sb" id="led" role="status" hidden><span class="dot"></span><span id="led-text"></span></span>
+      <span class="sb" id="led" role="status" hidden><span id="led-text"></span></span>
       <span id="stat"></span>
     </div>
     <div id="composer-wrap">
@@ -1505,7 +1517,6 @@ function getHtml(webview: vscode.Webview, a: Assets, cspNonce: string): string {
         <textarea id="inp" rows="1" placeholder="Ask sirbone…   ( / commands · @ files · ⌘V image )"></textarea>
         <button id="send" title="Send (Enter) · while running: stop, or interrupt with the draft">
           <svg class="arrow" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5"/><path d="M5 12l7-7 7 7"/></svg>
-          <svg class="spin" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M12 3a9 9 0 1 0 9 9"/></svg>
           <svg class="stop" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"><path d="M8 8l8 8"/><path d="M16 8l-8 8"/></svg>
         </button>
       </div>
@@ -2276,14 +2287,23 @@ function getHtml(webview: vscode.Webview, a: Assets, cspNonce: string): string {
   // concurrency cap or backing off after a rate limit. Shows a live countdown;
   // the next piece of stream traffic means requests flow again and clears it.
   const led = $('led'), ledText = $('led-text');
-  let ledTimer = null;
-  const clearThrottle = () => { if (ledTimer) { clearInterval(ledTimer); ledTimer = null; } led.hidden = true; };
+  let ledTimer = null, jobsTip = '';
+  const sendTitle = send.title;
+  // The ring has no text: its state rides in the send button's tooltip.
+  const syncSendTitle = () => {
+    send.title = [led.hidden ? '' : ledText.textContent, sendTitle, jobsTip].filter(Boolean).join('\\n');
+  };
+  const clearThrottle = () => {
+    if (ledTimer) { clearInterval(ledTimer); ledTimer = null; }
+    led.hidden = true; document.body.classList.remove('waiting'); syncSendTitle();
+  };
   const setThrottle = (t) => {
     clearThrottle();
-    led.hidden = false;
+    led.hidden = false; document.body.classList.add('waiting');
     if (t.kind !== 'backoff') {
       ledText.textContent = t.text || 'queued';
       led.title = 'Waiting for a free request slot: ' + (t.limit || '?') + ' requests already in flight';
+      syncSendTitle();
       return;
     }
     const what = String(t.reason || '').indexOf('429') >= 0 ? 'rate limited' : 'provider error';
@@ -2291,6 +2311,7 @@ function getHtml(webview: vscode.Webview, a: Assets, cspNonce: string): string {
     const paint = () => {
       const left = Math.max(0, Math.ceil((until - Date.now()) / 1000));
       ledText.textContent = what + ' · retry in ' + left + 's (' + t.attempt + '/' + t.max + ')';
+      syncSendTitle();
     };
     led.title = String(t.reason || '');
     paint();
@@ -2303,6 +2324,11 @@ function getHtml(webview: vscode.Webview, a: Assets, cspNonce: string): string {
     const throttled = m.type === 'throttle' || (m.type === 'substep' && m.ev && m.ev.type === 'throttle');
     if (throttled) { setThrottle(m.type === 'throttle' ? m : m.ev); return; }
     if (STREAM_TYPES.has(m.type)) clearThrottle();
+    if (m.type === 'jobs') {
+      document.body.classList.toggle('jobs', m.running > 0);
+      jobsTip = m.running ? m.running + ' background job' + (m.running > 1 ? 's' : '') + ' running:\\n' + m.tip : '';
+      syncSendTitle(); return;
+    }
     if (m.type === 'stream_text') streamAppend('assistant', m.text);
     else if (m.type === 'stream_thinking') streamAppend('thinking', m.text);
     else if (m.type === 'stream_ctx') setCtx(m.ctxPct);

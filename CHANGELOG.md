@@ -105,6 +105,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **VS Code send-button state ring.** A single 3px ring around the send/stop
+  button carries the run state, one signal at a time: orange pulse while a
+  request waits (queue or 429 back-off), accent arc spinning while the model
+  works, green pulse while background jobs run (fed by the job monitor). It
+  replaces the inner spinner and the status-bar LED dot; the status bar keeps
+  the back-off countdown as text, and the button tooltip lists the throttle
+  state and the running jobs. Animations respect `prefers-reduced-motion`.
+
 - **`todo` is now `plan`, everywhere.** The model-facing tool is `plan` with a
   `steps` field (the old `todos` field is still accepted), and the code follows:
   `PlanStore`/`PlanStep`/`PlanStatus`, `ToolRegistry::plan`, TUI `plan_block`.
