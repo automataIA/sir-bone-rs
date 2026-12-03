@@ -647,7 +647,7 @@ class JobMonitor implements vscode.Disposable {
 
   constructor(
     private readonly wake: (session: string, event: JobNotice, text: string) => void,
-    private readonly onRunning: (running: JobInfo[]) => void,
+    private readonly onRunning: () => void,
   ) {
     this.item.command = "sirbone.jobs.show";
   }
@@ -658,6 +658,13 @@ class JobMonitor implements vscode.Disposable {
     this.tracked.set(log, { session, at: Date.now(), command, origin });
     clearTimeout(this.timer);
     void this.tick();
+  }
+
+  // Running jobs launched by one chat session. The status bar item above stays
+  // machine-wide (`sirbone jobs` lists every project's jobs); the chat's send
+  // ring must not light up for, say, another project's long-lived server.
+  runningFor(session: string | undefined): JobInfo[] {
+    return session ? this.running.filter((j) => this.tracked.get(j.log)?.session === session) : [];
   }
 
   dispose() {
@@ -717,7 +724,7 @@ class JobMonitor implements vscode.Disposable {
 
   private render() {
     const r = this.running;
-    this.onRunning(r);
+    this.onRunning();
     if (!r.length) return this.item.hide();
     if (r.length === 1) {
       const c = (r[0].command ?? "?").replace(/\s+/g, " ");
@@ -752,9 +759,14 @@ class ChatViewProvider implements vscode.WebviewViewProvider {
   private pendingImages: string[] = [];
   readonly jobs = new JobMonitor(
     (session, event, text) => this.wake(session, event, text),
-    // Drives the green ring on the send button.
-    (running) => this.view?.webview.postMessage({ type: "jobs", running: running.length, tip: running.map((j) => `#${j.id} ${j.command ?? "?"}`).join("\n") }),
+    () => this.postJobs(),
   );
+
+  // Drives the jobs ring on the send button: only this chat's jobs.
+  private postJobs() {
+    const running = this.jobs.runningFor(this.sessionPath);
+    this.view?.webview.postMessage({ type: "jobs", running: running.length, tip: running.map((j) => `#${j.id} ${j.command ?? "?"}`).join("\n") });
+  }
 
   constructor(private readonly extensionUri: vscode.Uri) {}
 
@@ -762,6 +774,7 @@ class ChatViewProvider implements vscode.WebviewViewProvider {
     if (this.busy) { void vscode.window.showInformationMessage("Wait for the current response before starting a new chat."); return; }
     this.sessionPath = undefined;
     this.view?.webview.postMessage({ type: "cleared" });
+    this.postJobs();
   }
 
   // Report completion immediately. The model receives job output with the next
@@ -860,7 +873,8 @@ class ChatViewProvider implements vscode.WebviewViewProvider {
         if (this.busy) { void vscode.window.showInformationMessage("Wait for the current response before switching chats."); return; }
         const p = path.join(sessionsDir(cwd), path.basename(String(msg.id)));
         this.sessionPath = p;
-        return void view.webview.postMessage({ type: "load", title: sessionInfo(p, 0).title, events: sessionEvents(p) });
+        view.webview.postMessage({ type: "load", title: sessionInfo(p, 0).title, events: sessionEvents(p) });
+        return void this.postJobs();
       }
       if (msg?.type === "reset") return this.reset();
       // Route a prompt answer back to the running child's stdin control channel.
@@ -1357,18 +1371,27 @@ function getHtml(webview: vscode.Webview, a: Assets, cspNonce: string): string {
   /* Mid-run the button is a stop (an X). */
   body:has(#busy:checked) #send .arrow { display: none; }
   body:has(#busy:checked) #send .stop { display: block; }
-  /* State ring around the button, one signal at a time: waiting for the
-     provider (queue/429, orange pulse) > model working (accent arc spinning) >
-     background jobs running (green pulse). Equal specificity below, so the
-     later rule wins. */
-  #send::after { content: ''; position: absolute; inset: -5px; border-radius: 50%;
-                 border: 3px solid transparent; pointer-events: none; }
-  body:has(#busy:checked) #send::after { border-color: var(--accent); border-top-color: transparent;
-                                         animation: spin .8s linear infinite; }
-  body.jobs:not(:has(#busy:checked)) #send::after { border-color: var(--ok); animation: ringpulse 1.6s ease-in-out infinite; }
-  body.waiting:has(#busy) #send::after { border-color: var(--wait); animation: ringpulse 1s ease-in-out infinite; }
+  /* State ring around the button, one state at a time (syncRing picks it):
+     wait (queue/429: orange, pulses) > plan (one segment per step, done ones
+     filled, the current one pulses) > work (accent arc spinning) > fail (last
+     run stopped or errored: red, steady until the next message) > jobs (this
+     chat's background jobs: soft white, steady) > none. */
+  #send::after, #send::before { content: ''; position: absolute; inset: -5px; border-radius: 50%;
+                                pointer-events: none; }
+  #send::after { border: 3px solid transparent; }
+  body[data-ring="wait"] #send::after { border-color: var(--wait); animation: ringpulse 1s ease-in-out infinite; }
+  body[data-ring="work"] #send::after { border-color: var(--accent); border-top-color: transparent;
+                                        animation: spin .8s linear infinite; }
+  body[data-ring="fail"] #send::after { border-color: var(--danger); }
+  body[data-ring="jobs"] #send::after { border-color: color-mix(in srgb, var(--fg) 45%, transparent); }
+  body[data-ring="plan"] #send::after, body[data-ring="plan"] #send::before {
+    border: none;
+    -webkit-mask: radial-gradient(farthest-side, transparent calc(100% - 3px), #000 calc(100% - 3px));
+    mask: radial-gradient(farthest-side, transparent calc(100% - 3px), #000 calc(100% - 3px)); }
+  body[data-ring="plan"] #send::after { background: var(--ring-steps); }
+  body[data-ring="plan"] #send::before { background: var(--ring-cur); animation: ringpulse 1.2s ease-in-out infinite; }
   @keyframes ringpulse { 50% { opacity: .3; } }
-  @media (prefers-reduced-motion: reduce) { #send::after { animation: none !important; } }
+  @media (prefers-reduced-motion: reduce) { #send::after, #send::before { animation: none !important; } }
   /* One-line strip above the input: the message queued for after the run. */
   #queued { display: flex; align-items: center; gap: 6px; margin: 0 2px 6px; padding: 3px 8px;
             font-size: 11px; color: var(--muted); background: var(--field);
@@ -1752,7 +1775,7 @@ function getHtml(webview: vscode.Webview, a: Assets, cspNonce: string): string {
     $('plan-chev').textContent = collapsed ? '▴' : '▾';
   };
   planHead.addEventListener('click', () => { setPlanCollapsed(!planDock.classList.contains('collapsed')); stick(); });
-  const hidePlanDock = () => { planDock.hidden = true; planItems.replaceChildren(); };
+  const hidePlanDock = () => { planDock.hidden = true; planItems.replaceChildren(); syncRing(); };
   // The plan leaves the dock and scrolls with the chat as a tool-style card:
   // "Plan completed" when every step is done, "Plan stopped" when the run ended first.
   const detachPlan = () => {
@@ -1790,6 +1813,7 @@ function getHtml(webview: vscode.Webview, a: Assets, cspNonce: string): string {
     $('plan-cur').title = cur ? cur.content : '';
     planItems.replaceChildren(...planList(items).children);
     planDock.hidden = false;
+    syncRing();
     stick();
   };
   const syncAgents = () => {
@@ -2028,7 +2052,7 @@ function getHtml(webview: vscode.Webview, a: Assets, cspNonce: string): string {
       if (titleEl.textContent === 'New chat') setTitle(text.slice(0, 60));
       inp.value = ''; grow(); clearPills();
     }
-    busy.checked = true; stat.textContent = 'running…';
+    failed = false; setBusy(true); stat.textContent = 'running…';
     vscode.postMessage({ type: 'ask', text: prompt, automatic: !text });
   };
 
@@ -2344,7 +2368,27 @@ function getHtml(webview: vscode.Webview, a: Assets, cspNonce: string): string {
   // concurrency cap or backing off after a rate limit. Shows a live countdown;
   // the next piece of stream traffic means requests flow again and clears it.
   const led = $('led'), ledText = $('led-text');
-  let ledTimer = null, jobsTip = '';
+  let ledTimer = null, jobsTip = '', jobsCount = 0, failed = false;
+  // One ring state at a time, highest priority first (see the CSS above).
+  const syncRing = () => {
+    const live = busy.checked && plan && plan.length && !planDock.hidden;
+    const state = !led.hidden ? 'wait' : live ? 'plan' : busy.checked ? 'work'
+      : failed ? 'fail' : jobsCount ? 'jobs' : '';
+    document.body.dataset.ring = state;
+    if (state !== 'plan') return;
+    // One arc per step, small gaps between them, clockwise from the top.
+    const n = plan.length, seg = 360 / n, gap = Math.min(6, seg / 4);
+    const ip = plan.findIndex((i) => i.status === 'in_progress');
+    const cur = ip >= 0 ? ip : Math.max(0, plan.findIndex((i) => i.status !== 'completed'));
+    const arc = (i, color) => color + ' ' + (i * seg + gap / 2) + 'deg ' + ((i + 1) * seg - gap / 2) + 'deg';
+    const stops = plan.map((step, i) => 'transparent ' + (i * seg) + 'deg ' + (i * seg + gap / 2) + 'deg, '
+      + arc(i, step.status === 'completed' ? 'var(--accent)' : 'color-mix(in srgb, var(--fg) 18%, transparent)')
+      + ', transparent ' + ((i + 1) * seg - gap / 2) + 'deg ' + ((i + 1) * seg) + 'deg');
+    send.style.setProperty('--ring-steps', 'conic-gradient(' + stops.join(', ') + ')');
+    send.style.setProperty('--ring-cur', 'conic-gradient(transparent 0deg ' + (cur * seg + gap / 2) + 'deg, '
+      + arc(cur, 'var(--accent)') + ', transparent ' + ((cur + 1) * seg - gap / 2) + 'deg 360deg)');
+  };
+  const setBusy = (on) => { busy.checked = on; syncRing(); };
   const sendTitle = send.title;
   // The ring has no text: its state rides in the send button's tooltip.
   const syncSendTitle = () => {
@@ -2352,11 +2396,11 @@ function getHtml(webview: vscode.Webview, a: Assets, cspNonce: string): string {
   };
   const clearThrottle = () => {
     if (ledTimer) { clearInterval(ledTimer); ledTimer = null; }
-    led.hidden = true; document.body.classList.remove('waiting'); syncSendTitle();
+    led.hidden = true; syncSendTitle(); syncRing();
   };
   const setThrottle = (t) => {
     clearThrottle();
-    led.hidden = false; document.body.classList.add('waiting');
+    led.hidden = false; syncRing();
     if (t.kind !== 'backoff') {
       ledText.textContent = t.text || 'queued';
       led.title = 'Waiting for a free request slot: ' + (t.limit || '?') + ' requests already in flight';
@@ -2382,7 +2426,7 @@ function getHtml(webview: vscode.Webview, a: Assets, cspNonce: string): string {
     if (throttled) { setThrottle(m.type === 'throttle' ? m : m.ev); return; }
     if (STREAM_TYPES.has(m.type)) clearThrottle();
     if (m.type === 'jobs') {
-      document.body.classList.toggle('jobs', m.running > 0);
+      jobsCount = m.running; syncRing();
       jobsTip = m.running ? m.running + ' background job' + (m.running > 1 ? 's' : '') + ' running:\\n' + m.tip : '';
       syncSendTitle(); return;
     }
@@ -2395,7 +2439,7 @@ function getHtml(webview: vscode.Webview, a: Assets, cspNonce: string): string {
     else if (m.type === 'toolresult') addResult(m);
     else if (m.type === 'substep') addSubstep(m);
     else if (m.type === 'prompt') { finalizeStream(); showPrompt(m.id, m.prompt || {}); }
-    else if (m.type === 'error') { finalizeStream(); add('err', m.text); stat.textContent = ''; afterRun(false); }
+    else if (m.type === 'error') { finalizeStream(); add('err', m.text); stat.textContent = ''; afterRun(false); failed = true; syncRing(); }
     else if (m.type === 'attachError') add('err', m.text);
     else if (m.type === 'steered') {
       finalizeStream();
@@ -2403,9 +2447,9 @@ function getHtml(webview: vscode.Webview, a: Assets, cspNonce: string): string {
       add('notice', m.interrupted ? '⏹ interrupted · ↳ steer' : '↳ steer', 'steer');
       add('user', m.text); runStat();
     }
-    else if (m.type === 'idle') { busy.checked = false; closeTurnActivity(); flushNext(m.wakes || []); }
+    else if (m.type === 'idle') { setBusy(false); closeTurnActivity(); flushNext(m.wakes || []); }
     else if (m.type === 'job') addJob(m);
-    else if (m.type === 'cancelled') { finalizeStream(); add('notice', '↩ stopped', 'steer'); }
+    else if (m.type === 'cancelled') { finalizeStream(); add('notice', '↩ stopped', 'steer'); failed = true; syncRing(); }
     else if (m.type === 'notice') add('notice', m.text);
     else if (m.type === 'attached') addPill(m.label);
     else if (m.type === 'status') { setQuota(m.quota); }
@@ -2447,7 +2491,7 @@ function getHtml(webview: vscode.Webview, a: Assets, cspNonce: string): string {
       clearChat(); setTitle(m.title);
       for (const ev of m.events) renderRow(ev);
       closeTurnActivity();
-      histOverlay.hidden = true; busy.checked = false; stat.textContent = '';
+      histOverlay.hidden = true; failed = false; setBusy(false); stat.textContent = '';
     }
     else if (m.type === 'done') {
       finalizeStream();
@@ -2459,7 +2503,7 @@ function getHtml(webview: vscode.Webview, a: Assets, cspNonce: string): string {
     } else if (m.type === 'cleared') {
       streamEl = null; streamBuf = ''; streamKind = null;
       clearChat(); setTitle('New chat'); histOverlay.hidden = true;
-      busy.checked = false; stat.textContent = '';
+      failed = false; setBusy(false); stat.textContent = '';
       ctxpct.textContent = '—'; ctxfill.style.width = '0%'; quotaEl.textContent = '—';
     }
   });

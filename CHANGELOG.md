@@ -126,9 +126,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   listed in this release.
 
 - **VS Code send-button state ring.** A single 3px ring around the send/stop
-  button carries the run state, one signal at a time: orange pulse while a
-  request waits (queue or 429 back-off), accent arc spinning while the model
-  works, green pulse while background jobs run (fed by the job monitor). It
+  button carries the run state, one at a time: orange pulse while a request
+  waits (queue or 429 back-off); with a live plan, one segment per step —
+  completed steps filled, the current one pulsing; without a plan, an accent
+  arc spinning while the model works; steady red after a run was stopped or
+  ended by an error, until the next message; steady soft white while background
+  jobs started by *this chat* run (another project's long-lived job no longer
+  lights it — the machine-wide count stays in VS Code's status bar). It
   replaces the inner spinner and the status-bar LED dot; the status bar keeps
   the back-off countdown as text, and the button tooltip lists the throttle
   state and the running jobs. Animations respect `prefers-reduced-motion`.
