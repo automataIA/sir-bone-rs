@@ -2,7 +2,7 @@
   "name": "sirbone-vscode",
   "displayName": "Sir Bone",
   "description": "Chat panel that drives the sirbone CLI agent inside VS Code.",
-  "version": "0.10.6",
+  "version": "0.10.7",
   "publisher": "sirbone",
   "engines": {
     "vscode": "^1.97.0"
@@ -120,7 +120,7 @@
           "type": ["number", "null"],
           "default": null,
           "minimum": 0,
-          "markdownDescription": "Max LLM requests in flight at once (main agent + subagents); extra ones wait in a queue and the status bar shows an orange LED. Empty = automatic: 2 on z.ai / bigmodel (a third concurrent request gets HTTP 429), no cap elsewhere. `0` = no cap. Passed as `SIRBONE_MAX_CONCURRENT_REQUESTS`."
+          "markdownDescription": "Max LLM requests in flight at once (main agent + subagents); extra ones wait in a queue and the ring around the send button turns orange. Empty = automatic: 2 on z.ai / bigmodel (a third concurrent request gets HTTP 429), no cap elsewhere. `0` = no cap. Passed as `SIRBONE_MAX_CONCURRENT_REQUESTS`."
         },
         "sirbone.subagentModel": {
           "type": "string",

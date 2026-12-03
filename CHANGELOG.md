@@ -121,6 +121,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **VS Code extension 0.10.7.** Ships the plan dock and chat card, the send-button
+  state ring, subagent job tracking, Esc-to-stop and pending steer bubbles
+  listed in this release.
+
 - **VS Code send-button state ring.** A single 3px ring around the send/stop
   button carries the run state, one signal at a time: orange pulse while a
   request waits (queue or 429 back-off), accent arc spinning while the model
