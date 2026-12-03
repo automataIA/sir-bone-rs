@@ -221,15 +221,18 @@ fn dispatch(
                     return;
                 };
                 let path = PathBuf::from(session_id);
-                let messages = match session::load(&path).await {
-                    Ok(entries) => session::collapse(entries),
+                let (messages, steps) = match session::load(&path).await {
+                    Ok(entries) => {
+                        let steps = session::subagent_steps(&entries);
+                        (session::collapse(entries), steps)
+                    }
                     Err(e) => {
                         conn.respond_err(id, -32603, &format!("load failed: {e}"));
                         return;
                     }
                 };
                 for msg in &messages {
-                    for update in replay_updates(msg) {
+                    for update in replay_updates(msg, &steps) {
                         conn.notify(
                             "session/update",
                             json!({ "sessionId": session_id, "update": update }),
@@ -307,6 +310,9 @@ async fn run_prompt(
         content,
     };
     let _ = session::append(&path, &SessionEntry::Message(user_msg.clone())).await;
+    // Task boundary: the previous prompt's note is stale working memory and
+    // would be re-injected as a `<working_notes>` block on every turn.
+    deps.tools.notes.clear();
     // Prefix fingerprint for the run about to start (see `SessionEntry::RequestHeader`).
     let _ =
         session::append_request_header(&path, &deps.model, Some(&deps.system_prompt), &deps.tools)
@@ -319,8 +325,14 @@ async fn run_prompt(
     let pump = {
         let conn = conn.clone();
         let sid = session_id.to_string();
+        let path = path.clone();
         tokio::spawn(async move {
+            // Child steps of `agent` calls, persisted when each call ends.
+            let mut steps_log = session::SubagentLog::default();
             while let Some(ev) = rx.recv().await {
+                if let Some(entry) = steps_log.observe(&ev) {
+                    let _ = session::append(&path, &entry).await;
+                }
                 if let Some(update) = event_to_update(&ev) {
                     conn.notify(
                         "session/update",
@@ -421,6 +433,7 @@ async fn run_prompt(
         stream_rules: crate::stream_rules::install(deps.client.as_ref()),
         compacted_files: Vec::new(),
         last_request: None,
+        steering: Default::default(),
     };
     let run_result = crate::agent::run(&mut ctx).await;
     messages = std::mem::take(&mut ctx.messages);
@@ -528,7 +541,10 @@ fn event_to_update(ev: &AgentEvent) -> Option<Value> {
         AgentEvent::ToolCallStart { id, name, input } => json!({
             "sessionUpdate": "tool_call",
             "toolCallId": id,
-            "title": name,
+            "title": match input.get("description").and_then(Value::as_str) {
+                Some(d) if name == "agent" => format!("agent: {d}"),
+                _ => name.clone(),
+            },
             "kind": tool_kind(name),
             "status": "in_progress",
             "rawInput": input
@@ -552,6 +568,30 @@ fn event_to_update(ev: &AgentEvent) -> Option<Value> {
             "sessionUpdate": "agent_message_chunk",
             "content": { "type": "text", "text": text }
         }),
+        // ACP has no nested tool calls: a subagent's steps become their own
+        // cards, id-scoped under the parent call and titled `↳ name arg`.
+        AgentEvent::Subagent { parent, event } => match event.as_ref() {
+            AgentEvent::ToolCallStart { id, name, input } => json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": format!("{parent}/{id}"),
+                "title": format!("↳ {name} {}", crate::permissions::tool_inner(name, input)),
+                "kind": tool_kind(name),
+                "status": "in_progress",
+                "rawInput": input
+            }),
+            AgentEvent::ToolCallEnd {
+                id,
+                result,
+                is_error,
+                ..
+            } => json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": format!("{parent}/{id}"),
+                "status": if *is_error { "failed" } else { "completed" },
+                "content": [ { "type": "content", "content": { "type": "text", "text": result } } ]
+            }),
+            _ => return None,
+        },
         _ => return None,
     })
 }
@@ -581,8 +621,13 @@ fn todo_plan_update(ev: &AgentEvent) -> Option<Value> {
     Some(json!({ "sessionUpdate": "plan", "entries": entries }))
 }
 
-/// Replay a historical message as `session/update` inner objects (for `session/load`).
-fn replay_updates(msg: &Message) -> Vec<Value> {
+/// Replay a historical message as `session/update` inner objects (for
+/// `session/load`). An `agent` call is followed by its persisted child steps,
+/// rendered through the live path ([`event_to_update`]).
+fn replay_updates(
+    msg: &Message,
+    steps: &std::collections::HashMap<String, Vec<session::SubagentStep>>,
+) -> Vec<Value> {
     let mut out = Vec::new();
     for block in &msg.content {
         match block {
@@ -596,14 +641,24 @@ fn replay_updates(msg: &Message) -> Vec<Value> {
                     "content": { "type": "text", "text": text }
                 }));
             }
-            ContentBlock::ToolUse { id, name, input } => out.push(json!({
-                "sessionUpdate": "tool_call",
-                "toolCallId": id,
-                "title": name,
-                "kind": tool_kind(name),
-                "status": "completed",
-                "rawInput": input
-            })),
+            ContentBlock::ToolUse { id, name, input } => {
+                out.push(json!({
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": id,
+                    "title": name,
+                    "kind": tool_kind(name),
+                    "status": "completed",
+                    "rawInput": input
+                }));
+                out.extend(
+                    steps
+                        .get(id)
+                        .into_iter()
+                        .flatten()
+                        .flat_map(|step| step.events(id))
+                        .filter_map(|ev| event_to_update(&ev)),
+                );
+            }
             ContentBlock::ToolResult {
                 tool_use_id,
                 content,
@@ -628,6 +683,7 @@ fn tool_kind(name: &str) -> &'static str {
         "bash" | "job_status" => "execute",
         "grep" | "glob" | "code_map" => "search",
         "web_fetch" | "web_search" => "fetch",
+        "agent" => "think",
         _ => "other",
     }
 }
@@ -705,6 +761,43 @@ mod tests {
         assert_eq!(tool_kind("grep"), "search");
         assert_eq!(tool_kind("web_fetch"), "fetch");
         assert_eq!(tool_kind("something_else"), "other");
+    }
+
+    #[test]
+    fn subagent_steps_become_scoped_tool_cards() {
+        let start = AgentEvent::Subagent {
+            parent: "p1".into(),
+            event: Box::new(AgentEvent::ToolCallStart {
+                id: "c1".into(),
+                name: "read".into(),
+                input: json!({ "path": "src/a.rs" }),
+            }),
+        };
+        let u = event_to_update(&start).unwrap();
+        assert_eq!(u["sessionUpdate"], "tool_call");
+        assert_eq!(u["toolCallId"], "p1/c1");
+        assert_eq!(u["title"], "↳ read src/a.rs");
+        let end = AgentEvent::Subagent {
+            parent: "p1".into(),
+            event: Box::new(AgentEvent::ToolCallEnd {
+                id: "c1".into(),
+                name: "read".into(),
+                result: "ok".into(),
+                is_error: false,
+            }),
+        };
+        let u = event_to_update(&end).unwrap();
+        assert_eq!(u["toolCallId"], "p1/c1");
+        assert_eq!(u["status"], "completed");
+        let agent = AgentEvent::ToolCallStart {
+            id: "p1".into(),
+            name: "agent".into(),
+            input: json!({ "description": "audit tools", "prompt": "…" }),
+        };
+        assert_eq!(
+            event_to_update(&agent).unwrap()["title"],
+            "agent: audit tools"
+        );
     }
 
     #[test]
@@ -814,9 +907,38 @@ mod tests {
     }
 
     #[test]
+    fn replay_restores_subagent_steps_as_scoped_cards() {
+        let call = Message {
+            role: Role::Assistant,
+            injected: false,
+            content: vec![ContentBlock::ToolUse {
+                id: "a1".into(),
+                name: "agent".into(),
+                input: json!({ "description": "d", "prompt": "p" }),
+            }],
+        };
+        let steps = std::collections::HashMap::from([(
+            "a1".to_string(),
+            vec![session::SubagentStep {
+                id: "s1".into(),
+                name: "grep".into(),
+                input: json!({ "pattern": "unwrap" }),
+                is_error: Some(true),
+                result: Some("boom".into()),
+            }],
+        )]);
+        let up = replay_updates(&call, &steps);
+        assert_eq!(up.len(), 3, "{up:?}");
+        assert_eq!(up[1]["toolCallId"], "a1/s1");
+        assert_eq!(up[1]["sessionUpdate"], "tool_call");
+        assert_eq!(up[2]["toolCallId"], "a1/s1");
+        assert_eq!(up[2]["status"], "failed");
+    }
+
+    #[test]
     fn replay_maps_roles_and_tools() {
         let user = Message::user("q");
-        let up = replay_updates(&user);
+        let up = replay_updates(&user, &Default::default());
         assert_eq!(up[0]["sessionUpdate"], "user_message_chunk");
 
         let tool = Message {
@@ -828,7 +950,7 @@ mod tests {
                 input: json!({ "path": "a" }),
             }],
         };
-        let up = replay_updates(&tool);
+        let up = replay_updates(&tool, &Default::default());
         assert_eq!(up[0]["sessionUpdate"], "tool_call");
         assert_eq!(up[0]["kind"], "read");
         assert_eq!(up[0]["status"], "completed");

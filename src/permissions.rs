@@ -56,7 +56,121 @@ pub struct PermissionConfig {
     /// policy — hence `skip` rather than a config key.
     #[serde(skip)]
     pub review_only: bool,
+    /// The run's permission mode (`--permission-mode`), copied from the process
+    /// setting by `load` so every turn sees the mode the user last chose.
+    #[serde(skip)]
+    pub mode: PermissionMode,
 }
+
+/// How much authority the agent has without asking. Orthogonal to the stored
+/// allow/soft-deny rules, which apply in every mode.
+///
+/// The axis is reversibility, not command names: `full-access` stops asking for
+/// whatever the run's workspace snapshot can undo, and keeps asking for what it
+/// cannot (ignored files, `.git`, paths outside the project, a `git push`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PermissionMode {
+    /// Inspect and report only — same as `--review-only`.
+    ReadOnly,
+    /// Edits inside the project and temp dir run freely; writes elsewhere and
+    /// destructive commands ask.
+    #[default]
+    Workspace,
+    /// No questions for anything the workspace snapshot can roll back.
+    FullAccess,
+}
+
+impl PermissionMode {
+    pub const ALL: [Self; 3] = [Self::ReadOnly, Self::Workspace, Self::FullAccess];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "read-only",
+            Self::Workspace => "workspace",
+            Self::FullAccess => "full-access",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        let s = s.trim().to_ascii_lowercase().replace('_', "-");
+        Self::ALL.into_iter().find(|m| m.as_str() == s)
+    }
+}
+
+static MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(1);
+
+/// Set the process-wide mode (CLI flag at startup, `/permissions` at runtime).
+/// `read-only` also turns review-only on: the tool registry reads that flag to
+/// leave the writers out.
+pub fn set_mode(mode: PermissionMode) {
+    MODE.store(mode as u8, std::sync::atomic::Ordering::Relaxed);
+    if mode == PermissionMode::ReadOnly {
+        set_review_only(true);
+    }
+}
+
+/// The active mode. A review-only run is `read-only` whatever was stored.
+pub fn mode() -> PermissionMode {
+    if review_only() {
+        return PermissionMode::ReadOnly;
+    }
+    match MODE.load(std::sync::atomic::Ordering::Relaxed) {
+        2 => PermissionMode::FullAccess,
+        _ => PermissionMode::Workspace,
+    }
+}
+
+/// `/permissions [workspace|full-access]` for the TUI and the REPL: report or
+/// switch the mode for the next turn. `read-only` is startup-only — the tool
+/// registry is built without the writers — so it cannot be entered or left
+/// here. `Err` carries the message for a refused switch.
+pub fn mode_command(arg: &str) -> Result<String, String> {
+    let current = mode();
+    if arg.is_empty() {
+        return Ok(format!(
+            "permission mode: {} (/permissions workspace|full-access)",
+            current.as_str()
+        ));
+    }
+    let Some(next) = PermissionMode::parse(arg) else {
+        return Err(format!(
+            "unknown mode {arg:?} — use workspace or full-access"
+        ));
+    };
+    match (current, next) {
+        (PermissionMode::ReadOnly, _) => {
+            Err("read-only run: restart without --review-only/--permission-mode read-only".into())
+        }
+        (_, PermissionMode::ReadOnly) => {
+            Err("read-only is startup-only: restart with --permission-mode read-only".into())
+        }
+        (_, PermissionMode::FullAccess) if crate::snapshot::workspace_snapshots().is_none() => {
+            set_mode(next);
+            Ok(
+                "permission mode: full-access — no workspace snapshots here, so deletes and \
+                git history rewrites still ask"
+                    .into(),
+            )
+        }
+        _ => {
+            set_mode(next);
+            Ok(format!("permission mode: {}", next.as_str()))
+        }
+    }
+}
+
+/// The subset of [`GIT_GUARDRAILS`] a workspace snapshot cannot undo: a push
+/// publishes, `clean -x` deletes ignored files the snapshot never captured,
+/// and expiring the reflog or clearing stashes drops the git-side safety net.
+/// Everything else on the list only rewrites the work tree or local history,
+/// which the snapshot and the reflog both keep.
+pub const GIT_IRREVERSIBLE: &[&str] = &[
+    "Bash(git push*)",
+    "Bash(git clean -*x*)",
+    "Bash(git clean -*X*)",
+    "Bash(git reflog expire*)",
+    "Bash(git stash clear*)",
+];
 
 /// Process-wide review-only flag, set once by `--review-only` at startup.
 static REVIEW_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -125,7 +239,17 @@ impl PermissionConfig {
         let mut cfg: Self = crate::config::section("permissions")
             .and_then(|v| serde_json::from_value(v).ok())
             .unwrap_or_default();
-        for g in GIT_GUARDRAILS {
+        cfg.mode = mode();
+        // Full access relaxes only what a snapshot can undo — so without
+        // snapshots it keeps the whole list.
+        let guardrails = if cfg.mode == PermissionMode::FullAccess
+            && crate::snapshot::workspace_snapshots().is_some()
+        {
+            GIT_IRREVERSIBLE
+        } else {
+            GIT_GUARDRAILS
+        };
+        for g in guardrails {
             if !cfg.soft_deny.iter().any(|p| p == g) {
                 cfg.soft_deny.push((*g).to_string());
             }
@@ -438,8 +562,22 @@ pub fn is_destructive(cmd: &str) -> bool {
 /// against the working directory). `None` for anything else — callers then
 /// keep the normal destructive-command confirmation.
 pub fn plain_rm_targets(cmd: &str) -> Option<Vec<PathBuf>> {
+    rm_targets(cmd, false)
+}
+
+/// Like [`plain_rm_targets`], but `recursive` also accepts `rm -r`/`-R`/`-d`
+/// and `rmdir`: the caller (full-access) then has to vet every target as a
+/// whole tree, not as a single file.
+pub fn rm_targets(cmd: &str, recursive: bool) -> Option<Vec<PathBuf>> {
     const FIRST: &[&str] = &["rm", "rmdir", "dd", "shred", "mkfs", "sudo", "mv", "rename"];
-    const NULL_REDIRS: &[&str] = &["2>/dev/null", ">/dev/null", "1>/dev/null", "&>/dev/null", "2>&1"];
+    let flag_ok = |f: char| matches!(f, 'f' | 'v') || (recursive && matches!(f, 'r' | 'R' | 'd'));
+    const NULL_REDIRS: &[&str] = &[
+        "2>/dev/null",
+        ">/dev/null",
+        "1>/dev/null",
+        "&>/dev/null",
+        "2>&1",
+    ];
     let mut base = PathBuf::new();
     let mut targets = Vec::new();
     for seg in shell_segments(cmd)? {
@@ -456,17 +594,21 @@ pub fn plain_rm_targets(cmd: &str) -> Option<Vec<PathBuf>> {
                 }
                 base = base.join(dir);
             }
-            Some("rm") => {
+            Some(prog) if prog == "rm" || (recursive && prog == "rmdir") => {
                 for w in words {
                     match w {
                         "--" | "--force" | "--verbose" => {}
+                        "--recursive" | "--dir" if recursive => {}
                         _ if NULL_REDIRS.contains(&w) => {}
                         _ if w.starts_with('-') => {
-                            if !w[1..].chars().all(|f| matches!(f, 'f' | 'v')) || w.len() == 1 {
+                            if !w[1..].chars().all(flag_ok) || w.len() == 1 {
                                 return None;
                             }
                         }
-                        _ if w.contains(['*', '?', '[', ']', '{', '}', '$', '~', '`', '\'', '"', '\\', '>', '<']) => {
+                        _ if w.contains([
+                            '*', '?', '[', ']', '{', '}', '$', '~', '`', '\'', '"', '\\', '>', '<',
+                        ]) =>
+                        {
                             return None;
                         }
                         _ => targets.push(base.join(w)),
@@ -478,6 +620,44 @@ pub fn plain_rm_targets(cmd: &str) -> Option<Vec<PathBuf>> {
         }
     }
     (!targets.is_empty()).then_some(targets)
+}
+
+/// Whether a write to `target` lands outside the project (`cwd`) and the system
+/// temp dir — the `workspace` mode's boundary. `..` is folded lexically, then
+/// the deepest existing ancestor is canonicalized so a symlink inside the
+/// project that points elsewhere is judged by where it really writes.
+pub fn outside_workspace(target: &std::path::Path, cwd: &std::path::Path) -> bool {
+    use std::path::Component;
+    let mut norm = PathBuf::new();
+    for c in cwd.join(target).components() {
+        match c {
+            Component::ParentDir => {
+                norm.pop();
+            }
+            Component::CurDir => {}
+            other => norm.push(other),
+        }
+    }
+    let real = |p: &std::path::Path| -> PathBuf {
+        let mut rest = Vec::new();
+        let mut cur = p.to_path_buf();
+        loop {
+            if let Ok(c) = cur.canonicalize() {
+                return rest.iter().rev().fold(c, |acc, n| acc.join(n));
+            }
+            match (cur.file_name().map(|n| n.to_os_string()), cur.parent()) {
+                (Some(name), Some(parent)) => {
+                    rest.push(name);
+                    cur = parent.to_path_buf();
+                }
+                _ => return p.to_path_buf(),
+            }
+        }
+    };
+    let target = real(&norm);
+    ![real(cwd), real(&std::env::temp_dir())]
+        .iter()
+        .any(|root| target.starts_with(root))
 }
 
 /// Match a `Tool(body)` permission pattern against a tool name and its inner
@@ -586,23 +766,48 @@ pub fn parse_classification(text: &str, original: &str) -> (Decision, Option<Str
 mod tests {
     use super::*;
     use proptest::prelude::*;
+    use std::path::Path;
 
     #[test]
     fn plain_rm_targets_shapes() {
-        let t = |c: &str| plain_rm_targets(c).map(|v| v.iter().map(|p| p.display().to_string()).collect::<Vec<_>>());
+        let t = |c: &str| {
+            plain_rm_targets(c).map(|v| {
+                v.iter()
+                    .map(|p| p.display().to_string())
+                    .collect::<Vec<_>>()
+            })
+        };
         // Shapes seen in blocked ACB trajectories.
         assert_eq!(t("rm test.sh"), Some(vec!["test.sh".into()]));
-        assert_eq!(t("rm -f t.txt; cat > /tmp/x <<'EOF'\nhi\nEOF"), Some(vec!["t.txt".into()]));
+        assert_eq!(
+            t("rm -f t.txt; cat > /tmp/x <<'EOF'\nhi\nEOF"),
+            Some(vec!["t.txt".into()])
+        );
         assert_eq!(
             t("cd /work && rm a_test.go b_test.go && /usr/local/bin/run_code.sh go s.go"),
             Some(vec!["/work/a_test.go".into(), "/work/b_test.go".into()])
         );
-        assert_eq!(t("rm /work/x.rkt 2>/dev/null; true"), Some(vec!["/work/x.rkt".into()]));
+        assert_eq!(
+            t("rm /work/x.rkt 2>/dev/null; true"),
+            Some(vec!["/work/x.rkt".into()])
+        );
         // Everything else keeps the confirmation.
         for c in [
-            "rm -rf build", "rm -r x", "rm -d x", "rm *.o", "rm $F", "rm ~/x", "sudo rm a",
-            "rm a && dd if=/dev/zero of=b", "rm $(ls)", "rm", "rmdir d", "cd $HOME && rm a",
-            "rm 'a b'", "rm -i a", "mv solution.go t.go && rm t.go",
+            "rm -rf build",
+            "rm -r x",
+            "rm -d x",
+            "rm *.o",
+            "rm $F",
+            "rm ~/x",
+            "sudo rm a",
+            "rm a && dd if=/dev/zero of=b",
+            "rm $(ls)",
+            "rm",
+            "rmdir d",
+            "cd $HOME && rm a",
+            "rm 'a b'",
+            "rm -i a",
+            "mv solution.go t.go && rm t.go",
         ] {
             assert_eq!(t(c), None, "{c}");
         }
@@ -694,8 +899,7 @@ mod tests {
         // actually parses it — distinguishes the real loader from a
         // `Default::default()` short-circuit (which would leave the vecs empty).
         // Env mutation is process-global, so serialize it and restore HOME after.
-        static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = crate::HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
         let tmp = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(tmp.path().join(".sirbone")).unwrap();
@@ -1032,5 +1236,59 @@ mod tests {
         // mutation overshoots past the second "ab" (first match far in).
         assert!(glob_matches("x*ab*ab*y", "x_abab_y"));
         assert!(glob_matches("x*ab*ab*y", "x____abab_y"));
+    }
+
+    #[test]
+    fn permission_mode_parses_its_own_names_and_aliases() {
+        for m in PermissionMode::ALL {
+            assert_eq!(PermissionMode::parse(m.as_str()), Some(m));
+        }
+        assert_eq!(
+            PermissionMode::parse(" Full_Access "),
+            Some(PermissionMode::FullAccess)
+        );
+        assert_eq!(PermissionMode::parse("yolo"), None);
+    }
+
+    #[test]
+    fn recursive_rm_targets_only_when_asked() {
+        let t = |c: &str, r| rm_targets(c, r);
+        assert_eq!(t("rm -rf build", false), None);
+        assert_eq!(t("rm -rf build", true), Some(vec![PathBuf::from("build")]));
+        assert_eq!(t("rmdir out", false), None);
+        assert_eq!(
+            t("cd a && rmdir out", true),
+            Some(vec![PathBuf::from("a/out")])
+        );
+        assert_eq!(t("rm --recursive x", true), Some(vec![PathBuf::from("x")]));
+        // Globs, sudo and other destroyers stay out even when recursive.
+        assert_eq!(t("rm -rf *", true), None);
+        assert_eq!(t("sudo rm -rf x", true), None);
+        assert_eq!(t("rm -rf x; shred y", true), None);
+        assert_eq!(t("rm -rfi x", true), None);
+    }
+
+    #[test]
+    fn workspace_boundary_is_cwd_plus_temp_and_follows_symlinks() {
+        // Reads HOME: another test pointing it at a temp dir would put
+        // `~/.bashrc` inside the temp boundary.
+        let _guard = crate::HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let proj = tempfile::tempdir().expect("tmp");
+        let cwd = proj.path();
+        assert!(!outside_workspace(Path::new("src/new.rs"), cwd));
+        assert!(!outside_workspace(&std::env::temp_dir().join("x/y"), cwd));
+        let home = dirs::home_dir().expect("home");
+        assert!(outside_workspace(&home.join(".bashrc"), cwd));
+        // `..` folds lexically before the boundary check.
+        assert!(outside_workspace(Path::new("/etc/passwd"), cwd));
+        assert!(outside_workspace(
+            Path::new("../../../../../../../etc/x"),
+            cwd
+        ));
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("/etc", cwd.join("link")).expect("symlink");
+            assert!(outside_workspace(Path::new("link/hosts"), cwd));
+        }
     }
 }

@@ -2,11 +2,18 @@
   "name": "sirbone-vscode",
   "displayName": "Sir Bone",
   "description": "Chat panel that drives the sirbone CLI agent inside VS Code.",
-  "version": "0.10.2",
+  "version": "0.10.6",
   "publisher": "sirbone",
-  "engines": { "vscode": "^1.97.0" },
-  "categories": ["Other"],
-  "repository": { "type": "git", "url": "https://github.com/automataIA/sir-bone-rs.git" },
+  "engines": {
+    "vscode": "^1.97.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/automataIA/sir-bone-rs.git"
+  },
   "license": "MIT OR Apache-2.0",
   "icon": "images/icon.png",
   "main": "./out/extension.js",
@@ -14,20 +21,53 @@
   "contributes": {
     "viewsContainers": {
       "activitybar": [
-        { "id": "sirbone", "title": "Sir Bone", "icon": "images/icon.svg" }
+        {
+          "id": "sirbone",
+          "title": "Sir Bone",
+          "icon": "images/icon.svg"
+        }
       ]
     },
     "views": {
       "sirbone": [
-        { "id": "sirbone.chatView", "name": "Chat", "type": "webview" }
+        {
+          "id": "sirbone.chatView",
+          "name": "Chat",
+          "type": "webview"
+        }
       ]
     },
     "commands": [
-      { "command": "sirbone.openChat", "title": "Sirbone: Open Chat" },
-      { "command": "sirbone.newChat", "title": "New Chat", "icon": "$(add)" },
-      { "command": "sirbone.openSettings", "title": "Sir Bone: Settings", "icon": "$(gear)" },
-      { "command": "sirbone.signIn", "title": "Sir Bone: Sign in / set API key" },
-      { "command": "sirbone.setThinkingLevel", "title": "Sir Bone: Set thinking level" }
+      {
+        "command": "sirbone.openChat",
+        "title": "Sirbone: Open Chat"
+      },
+      {
+        "command": "sirbone.newChat",
+        "title": "New Chat",
+        "icon": "$(add)"
+      },
+      {
+        "command": "sirbone.openSettings",
+        "title": "Sir Bone: Settings",
+        "icon": "$(gear)"
+      },
+      {
+        "command": "sirbone.signIn",
+        "title": "Sir Bone: Sign in / set API key"
+      },
+      {
+        "command": "sirbone.setThinkingLevel",
+        "title": "Sir Bone: Set thinking level"
+      },
+      {
+        "command": "sirbone.setModel",
+        "title": "Sir Bone: Select model"
+      },
+      {
+        "command": "sirbone.setPermissionMode",
+        "title": "Sir Bone: Set permission mode"
+      }
     ],
     "configuration": {
       "title": "Sir Bone",
@@ -39,9 +79,27 @@
         },
         "sirbone.extraArgs": {
           "type": "array",
-          "items": { "type": "string" },
+          "items": {
+            "type": "string"
+          },
           "default": [],
           "markdownDescription": "Extra command-line flags appended to every run. Use for options without a dedicated setting below, e.g. `[\"--anthropic-base-url\", \"https://...\"]`."
+        },
+        "sirbone.permissionMode": {
+          "type": "string",
+          "enum": ["workspace", "full-access", "read-only"],
+          "enumDescriptions": [
+            "Edits inside the workspace run freely; writes elsewhere and destructive commands ask.",
+            "No questions for anything the workspace snapshot can roll back. Still asks for git push, deleting ignored files or .git, protected config, and your soft_deny rules.",
+            "Inspect and report only (same as --review-only): no file writes."
+          ],
+          "default": "workspace",
+          "markdownDescription": "How much Sir Bone may do without asking. Passed as `SIRBONE_PERMISSION_MODE`; applies from the next turn. `full-access` relies on workspace snapshots (`sirbone.snapshots`): with them off, deletes and git history rewrites keep asking."
+        },
+        "sirbone.jobs.autoWake": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "When a background job (`bash` with `background: true`) started from this chat finishes, send its exit code and the last log lines back to the chat as the next message so the agent continues on its own. A message already queued for the end of a running turn goes first. Off: you only get the notification."
         },
         "sirbone.planMode": {
           "type": "boolean",
@@ -58,10 +116,20 @@
           "default": "",
           "markdownDescription": "Model id to use for this workspace. Empty keeps the project's last model / provider default. Passed as `SIRBONE_MODEL`."
         },
+        "sirbone.subagentModel": {
+          "type": "string",
+          "default": "",
+          "markdownDescription": "Model id for subagents spawned by the `agent` tool (parallel delegated tasks). A cheaper/faster model is fine. Empty = same model as the main agent (or the project's `subagent.model` from the TUI settings). Passed as `SIRBONE_SUBAGENT_MODEL`."
+        },
+        "sirbone.subagents": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "Let the agent delegate work to parallel subagents (`agent` tool). Each subagent can edit files; a file one subagent is writing is locked for the others. Off sets `SIRBONE_NO_SUBAGENTS`."
+        },
         "sirbone.thinkingBudget": {
           "type": "number",
           "default": 0,
-          "markdownDescription": "Extended-thinking budget in tokens: lets the model reason before answering. `0` disables it. Levels: 8000 = low, 16000 = medium, 32000 = max (on GLM these map to reasoning-effort levels). Or use the command \"Sir Bone: Set thinking level\" / click the model chip. Passed as `SIRBONE_THINKING_BUDGET`."
+          "markdownDescription": "Extended-thinking budget in tokens: lets the model reason before answering. `0` disables it. Levels: 8000 = low, 16000 = medium, 32000 = max (on GLM these map to reasoning-effort levels). Use the command \"Sir Bone: Set thinking level\" or click the thinking level in the status bar. Passed as `SIRBONE_THINKING_BUDGET`."
         },
         "sirbone.maxSteps": {
           "type": "number",
@@ -118,7 +186,7 @@
   },
   "scripts": {
     "assets": "node scripts/copy-assets.mjs",
-    "compile": "npm run assets && tsc -p ./",
+    "compile": "npm run assets && tsc -p ./ && node scripts/check-webview.cjs",
     "watch": "tsc -watch -p ./"
   },
   "devDependencies": {

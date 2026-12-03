@@ -118,7 +118,10 @@ async fn token_request(form: &[(&str, &str)]) -> Result<(String, String, u64)> {
         .finish();
     let response = crate::ai::http_client()
         .post(TOKEN_URL)
-        .header(reqwest::header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .header(
+            reqwest::header::CONTENT_TYPE,
+            "application/x-www-form-urlencoded",
+        )
         .body(body)
         .send()
         .await?;
@@ -136,7 +139,9 @@ async fn token_request(form: &[(&str, &str)]) -> Result<(String, String, u64)> {
     let refresh = body["refresh_token"]
         .as_str()
         .context("Codex token response missing refresh_token")?;
-    let expires_in = body["expires_in"].as_u64().context("Codex token response missing expires_in")?;
+    let expires_in = body["expires_in"]
+        .as_u64()
+        .context("Codex token response missing expires_in")?;
     Ok((access.to_string(), refresh.to_string(), expires_in))
 }
 
@@ -151,7 +156,10 @@ fn auth_from_tokens(access: String, refresh: String, expires_in: u64) -> Result<
 
 /// The `chatgpt_account_id` the backend requires as a request header.
 fn account_id_from_jwt(token: &str) -> Result<String> {
-    let payload = token.split('.').nth(1).context("Codex access token is not a JWT")?;
+    let payload = token
+        .split('.')
+        .nth(1)
+        .context("Codex access token is not a JWT")?;
     let decoded = URL_SAFE
         .decode(payload)
         .or_else(|_| URL_SAFE_NO_PAD.decode(payload))
@@ -179,7 +187,10 @@ pub fn save_auth(auth: &CodexAuth) -> Result<()> {
 pub fn load_auth() -> Result<CodexAuth> {
     let path = crate::config::codex_auth_path().context("HOME is not set")?;
     let bytes = std::fs::read(&path).with_context(|| {
-        format!("no ChatGPT login at {} — run `sirbone login --codex`", path.display())
+        format!(
+            "no ChatGPT login at {} — run `sirbone login --codex`",
+            path.display()
+        )
     })?;
     Ok(serde_json::from_slice(&bytes)?)
 }
@@ -270,8 +281,16 @@ fn to_responses_input(messages: &[&Message]) -> (String, Vec<Value>) {
                 }
             }
             Role::User | Role::Assistant | Role::Tool => {
-                let role = if message.role == Role::Assistant { "assistant" } else { "user" };
-                let text_type = if message.role == Role::Assistant { "output_text" } else { "input_text" };
+                let role = if message.role == Role::Assistant {
+                    "assistant"
+                } else {
+                    "user"
+                };
+                let text_type = if message.role == Role::Assistant {
+                    "output_text"
+                } else {
+                    "input_text"
+                };
                 let mut text = String::new();
                 // Flush accumulated prose before a tool block so wire order
                 // mirrors transcript order (speak, then call).
@@ -293,7 +312,11 @@ fn to_responses_input(messages: &[&Message]) -> (String, Vec<Value>) {
                             }
                             text.push_str(t);
                         }
-                        ContentBlock::ToolUse { id, name, input: args } => {
+                        ContentBlock::ToolUse {
+                            id,
+                            name,
+                            input: args,
+                        } => {
                             flush(&mut text, &mut input);
                             input.push(json!({
                                 "type": "function_call",
@@ -302,7 +325,11 @@ fn to_responses_input(messages: &[&Message]) -> (String, Vec<Value>) {
                                 "arguments": args.to_string(),
                             }));
                         }
-                        ContentBlock::ToolResult { tool_use_id, content, .. } => {
+                        ContentBlock::ToolResult {
+                            tool_use_id,
+                            content,
+                            ..
+                        } => {
                             flush(&mut text, &mut input);
                             input.push(json!({
                                 "type": "function_call_output",
@@ -453,17 +480,22 @@ impl TurnAcc {
             "response.output_item.done" if event["item"]["type"] == "function_call" => {
                 let item = &event["item"];
                 let item_id = item["id"].as_str().unwrap_or_default().to_string();
-                let (call_id, name, buffered) = self
-                    .pending
-                    .remove(&item_id)
-                    .unwrap_or((item_id, String::new(), String::new()));
+                let (call_id, name, buffered) = self.pending.remove(&item_id).unwrap_or((
+                    item_id,
+                    String::new(),
+                    String::new(),
+                ));
                 let arguments = if buffered.is_empty() {
                     item["arguments"].as_str().unwrap_or("{}")
                 } else {
                     &buffered
                 };
                 self.calls.push(ToolCall {
-                    id: if call_id.is_empty() { "codex-tool".into() } else { call_id },
+                    id: if call_id.is_empty() {
+                        "codex-tool".into()
+                    } else {
+                        call_id
+                    },
                     name: if name.is_empty() {
                         item["name"].as_str().unwrap_or_default().to_string()
                     } else {
@@ -476,7 +508,8 @@ impl TurnAcc {
             "response.completed" | "response.incomplete" => {
                 let usage = &event["response"]["usage"];
                 self.usage.input = crate::ai::json_u64(&usage["input_tokens"]).unwrap_or(0) as u32;
-                self.usage.output = crate::ai::json_u64(&usage["output_tokens"]).unwrap_or(0) as u32;
+                self.usage.output =
+                    crate::ai::json_u64(&usage["output_tokens"]).unwrap_or(0) as u32;
                 self.finished = true;
                 Ok(None)
             }
@@ -484,12 +517,17 @@ impl TurnAcc {
                 let error = &event["response"]["error"];
                 Err(format!(
                     "Codex response failed: {}",
-                    error["message"].as_str().unwrap_or_else(|| error["code"].as_str().unwrap_or("unknown"))
+                    error["message"]
+                        .as_str()
+                        .unwrap_or_else(|| error["code"].as_str().unwrap_or("unknown"))
                 ))
             }
             "error" => Err(format!(
                 "Codex stream error: {}",
-                event["message"].as_str().or_else(|| event["error"]["message"].as_str()).unwrap_or("unknown")
+                event["message"]
+                    .as_str()
+                    .or_else(|| event["error"]["message"].as_str())
+                    .unwrap_or("unknown")
             )),
             _ => Ok(None),
         }
@@ -572,7 +610,6 @@ impl LlmClient for CodexClient {
         let mut attempt = 0u32;
         let response = loop {
             if cancel.is_cancelled() {
-                events.send(AgentEvent::Cancelled).await.ok();
                 return Ok(empty_turn());
             }
             attempt += 1;
@@ -587,7 +624,6 @@ impl LlmClient for CodexClient {
             let opened = tokio::select! {
                 r = sent => r,
                 _ = cancel.cancelled() => {
-                    events.send(AgentEvent::Cancelled).await.ok();
                     return Ok(empty_turn());
                 }
             };
@@ -602,7 +638,9 @@ impl LlmClient for CodexClient {
                         save_auth(&auth)?;
                         continue;
                     }
-                    if attempt < crate::ai::MAX_ATTEMPTS && (status.as_u16() == 429 || status.is_server_error()) {
+                    if attempt < crate::ai::MAX_ATTEMPTS
+                        && (status.as_u16() == 429 || status.is_server_error())
+                    {
                         backoff(attempt, cancel, &format!("codex HTTP {status}")).await;
                         continue;
                     }
@@ -627,12 +665,13 @@ impl LlmClient for CodexClient {
             chunk = stream.next() => chunk,
             _ = cancel.cancelled() => {
                 // Dropping the stream closes the connection mid-flight.
-                events.send(AgentEvent::Cancelled).await.ok();
                 return Ok(empty_turn());
             }
         } {
             buffer.push_str(&String::from_utf8_lossy(
-                chunk.map_err(|e| anyhow::anyhow!("reading Codex stream: {e}"))?.as_ref(),
+                chunk
+                    .map_err(|e| anyhow::anyhow!("reading Codex stream: {e}"))?
+                    .as_ref(),
             ));
             while let Some(end) = buffer.find('\n') {
                 let line: String = buffer.drain(..=end).collect();
@@ -761,13 +800,17 @@ mod tests {
     fn mapping_covers_system_tools_and_results() {
         let system = Message {
             role: Role::System,
-            content: vec![ContentBlock::Text { text: "be terse".into() }],
+            content: vec![ContentBlock::Text {
+                text: "be terse".into(),
+            }],
             injected: false,
         };
         let mut user_msg = user("list files");
-        user_msg
-            .content
-            .push(ContentBlock::ToolResult { tool_use_id: "c1".into(), content: "a.rs".into(), is_error: false });
+        user_msg.content.push(ContentBlock::ToolResult {
+            tool_use_id: "c1".into(),
+            content: "a.rs".into(),
+            is_error: false,
+        });
         let mut assistant = Message::assistant("running ls");
         assistant.content.push(ContentBlock::ToolUse {
             id: "c1".into(),
@@ -792,8 +835,10 @@ mod tests {
     #[test]
     fn events_fold_into_text_calls_and_usage() {
         let mut acc = TurnAcc::default();
-        acc.apply(r#"{"type":"response.output_text.delta","delta":"Hel"}"#).unwrap();
-        acc.apply(r#"{"type":"response.output_text.delta","delta":"lo"}"#).unwrap();
+        acc.apply(r#"{"type":"response.output_text.delta","delta":"Hel"}"#)
+            .unwrap();
+        acc.apply(r#"{"type":"response.output_text.delta","delta":"lo"}"#)
+            .unwrap();
         acc.apply(
             r#"{"type":"response.output_item.added","item":{"type":"function_call","id":"fc1","call_id":"call1","name":"bash"}}"#,
         )
@@ -836,7 +881,11 @@ mod tests {
         assert_eq!(code_from_pasted_url(&url, &state).unwrap(), "abc123");
         assert_eq!(code_from_pasted_url("xyz", &state).unwrap(), "xyz");
         assert!(code_from_pasted_url(&url, "other").is_err());
-        assert!(code_from_pasted_url("http://localhost:1455/auth/callback?state=x", state.as_str()).is_err());
+        assert!(code_from_pasted_url(
+            "http://localhost:1455/auth/callback?state=x",
+            state.as_str()
+        )
+        .is_err());
     }
 
     #[test]
@@ -856,11 +905,14 @@ mod tests {
     fn account_id_comes_from_the_jwt_claim() {
         // header.payload.signature with payload = {"https://api.openai.com/auth":
         // {"chatgpt_account_id": "acc-1"}}
-        let payload = URL_SAFE.encode(r#"{"https://api.openai.com/auth":{"chatgpt_account_id":"acc-1"}}"#);
-        let token = format!("{}.{}.{}",
+        let payload =
+            URL_SAFE.encode(r#"{"https://api.openai.com/auth":{"chatgpt_account_id":"acc-1"}}"#);
+        let token = format!(
+            "{}.{}.{}",
             URL_SAFE.encode(r#"{"alg":"none"}"#),
             payload,
-            URL_SAFE.encode("sig"));
+            URL_SAFE.encode("sig")
+        );
         assert_eq!(account_id_from_jwt(&token).unwrap(), "acc-1");
         assert!(account_id_from_jwt("not-a-jwt").is_err());
     }

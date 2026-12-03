@@ -9,6 +9,77 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Parallel subagents.** New `agent` tool: the model delegates self-contained
+  tasks to child agents that run in parallel (up to 4) with the full tool set
+  minus `agent`. The first subagent to write a file owns it; a parallel write to
+  the same file is refused with the owner's name, and a shell command that
+  modifies a file another subagent owns is flagged as a conflict (not
+  reverted) in the result and the final report. "Allow always" given to one
+  subagent covers its siblings and the parent session. Model via
+  `SIRBONE_SUBAGENT_MODEL`, config `subagent.model`, the TUI Settings row or the
+  VS Code setting `sirbone.subagentModel` (default: the main model). Child steps
+  render nested under the agent card in the TUI, VS Code and Zed, and are saved
+  in the session (outside the model's history) so a resumed chat shows them again. On by default;
+  disable with `SIRBONE_NO_SUBAGENTS=1` or `subagent.enabled: false`.
+- **Permission modes.** `--permission-mode read-only|workspace|full-access`
+  (env `SIRBONE_PERMISSION_MODE`, `/permissions` at runtime, VS Code setting
+  `sirbone.permissionMode`). Workspace (default) asks before writing outside the
+  project or temp dir. Full access auto-allows deletes only when the run
+  snapshot can restore every target; `.git`, ignored and build/dependency
+  directories, and irreversible git operations still ask.
+- **Mid-run steering.** Type while the agent works: Enter delivers the message
+  after the current step (tool batch or final answer), Alt-Enter queues it for
+  after the run, Esc with a draft (TUI) or the stop button with a draft
+  (VS Code) interrupts the response being generated and sends the correction.
+  The VS Code send button turns into a stop X while running, and a one-line
+  strip above the input shows the queued message. Headless stream-json accepts
+  `{"type":"steer","text":"…","interrupt":false}` on stdin and emits
+  `steered` / `cancelled` events.
+- **Card-style prompt dialogs** for permissions and `ask_user` questions in the
+  TUI and VS Code: one card per option with a description, number keys to pick,
+  an "Other…" / "Deny with feedback…" row.
+- **Background-job monitoring and auto-wake.** Finished background `bash` jobs
+  no longer wait for the model to poll. New read-only `sirbone jobs [--json]
+  [--since-secs N]` scans `~/.sirbone/jobs` (running/finished, exit code, log
+  path). In VS Code a status-bar item shows running jobs (click for the log or
+  a quick pick) and a notification reports each job's end with "Open log". In
+  the TUI and VS Code, a finished job also posts a short summary as the next
+  user turn in the chat that launched it, so the agent resumes by itself; a
+  message you queued goes first, and several finished jobs are merged into one
+  turn. Jobs adopted from another process never wake the agent. On by default;
+  disable with config `jobs.auto_wake: false` (TUI) or the VS Code setting
+  `sirbone.jobs.autoWake`. Zed/ACP has no live job view.
+
+### Fixed
+
+- **Times follow the system clock.** VS Code tool cards showed the UTC hour
+  during a live run (the time was sliced out of a UTC ISO string); they now use
+  the local zone and DST, like replayed sessions. CLI log lines are stamped in
+  local time instead of UTC.
+
+- **`--thinking-budget` accepts level names.** `off`/`light`/`none`, `low`,
+  `medium`, `max`/`high` (also via `SIRBONE_THINKING_BUDGET`), the same names
+  `doctor` and Settings show; a token count works as before. A model that
+  re-invoked `sirbone --thinking-budget light` used to fail with "invalid digit".
+
+- **Image input from a path or a copied file.** An image path written or dropped
+  into the prompt (TUI, VS Code, `-p`; absolute, `~/`, relative, quoted or
+  `file://`) is now attached to the turn when the model reads images; before, the
+  model only got the text and its `read` failed on the PNG. Ctrl-V / `/paste`
+  also attach an image *file* copied in a file manager (`text/uri-list`), not
+  only a bitmap. `read` on an image or binary file now says so instead of
+  "cannot open".
+
+- **Token usage includes subagents.** The `[usage]` line and the session's run
+  usage now add the LLM calls and tokens of `agent` children (they used to count
+  the parent alone), and report `subagent_spawns`, `child_calls` and
+  `child_input_tokens`. Peak context stays the parent's.
+- **Images are no longer dropped silently.** A missing attachment fails the turn;
+  vision support is inferred from the endpoint, with `--vision` /
+  `SIRBONE_VISION=1|0` as override.
+
 ### Changed
 
 - **VS Code Settings panel groups skills by the folder they come from.** The

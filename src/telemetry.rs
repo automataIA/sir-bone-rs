@@ -153,6 +153,57 @@ pub static BEST_OF_ATTEMPTS: AtomicU64 = AtomicU64::new(0);
 /// it means the extra runs were paid for and bought nothing.
 pub static BEST_OF_SELECTIONS: AtomicU64 = AtomicU64::new(0);
 
+/// `agent` children started.
+pub static SUBAGENT_SPAWNS: AtomicU64 = AtomicU64::new(0);
+/// LLM traffic of `agent` children. A child's `ContextUsage` is not forwarded
+/// to the parent's event stream (only its steps are, for display), so without
+/// these the run's token totals would count the parent alone and make a
+/// subagent arm look cheaper than it is.
+pub static CHILD_LLM_CALLS: AtomicU64 = AtomicU64::new(0);
+pub static CHILD_INPUT_TOKENS: AtomicU64 = AtomicU64::new(0);
+pub static CHILD_CACHED_TOKENS: AtomicU64 = AtomicU64::new(0);
+pub static CHILD_OUTPUT_TOKENS: AtomicU64 = AtomicU64::new(0);
+
+/// `[calls, input, cached, output]` of all children so far; a run reads it
+/// before and after to get its own share.
+pub fn child_usage() -> [u64; 4] {
+    [
+        get(&CHILD_LLM_CALLS),
+        get(&CHILD_INPUT_TOKENS),
+        get(&CHILD_CACHED_TOKENS),
+        get(&CHILD_OUTPUT_TOKENS),
+    ]
+}
+
+/// LLM traffic of the read-only pre-pass (`localize`). It drains its events into
+/// a private channel, so without these its calls would never reach the run's
+/// usage and the localize arm would look cheaper than it is.
+pub static PREPASS_LLM_CALLS: AtomicU64 = AtomicU64::new(0);
+pub static PREPASS_INPUT_TOKENS: AtomicU64 = AtomicU64::new(0);
+pub static PREPASS_CACHED_TOKENS: AtomicU64 = AtomicU64::new(0);
+pub static PREPASS_OUTPUT_TOKENS: AtomicU64 = AtomicU64::new(0);
+
+const PREPASS: [&AtomicU64; 4] = [
+    &PREPASS_LLM_CALLS,
+    &PREPASS_INPUT_TOKENS,
+    &PREPASS_CACHED_TOKENS,
+    &PREPASS_OUTPUT_TOKENS,
+];
+
+/// Add one `[calls, input, cached, output]` sample to the pre-pass counters.
+pub fn add_prepass(usage: [u64; 4]) {
+    for (counter, n) in PREPASS.into_iter().zip(usage) {
+        add(counter, n);
+    }
+}
+
+/// `[calls, input, cached, output]` of pre-passes since the last take, reset to
+/// zero. The pre-pass runs before the run that consumes it, so a before/after
+/// delta like [`child_usage`] would subtract it away; taking attributes it once.
+pub fn take_prepass_usage() -> [u64; 4] {
+    PREPASS.map(|counter| counter.swap(0, Ordering::Relaxed))
+}
+
 pub fn add(counter: &AtomicU64, n: u64) {
     counter.fetch_add(n, Ordering::Relaxed);
 }
@@ -284,6 +335,17 @@ mod tests {
     /// increments consumed by the other one's call. Anything touching the
     /// process-wide counters takes this first.
     static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn prepass_usage_is_taken_once() {
+        let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        take_prepass_usage();
+        add_prepass([1, 100, 40, 7]);
+        add_prepass([0, 0, 0, 3]);
+        assert_eq!(take_prepass_usage(), [1, 100, 40, 10]);
+        // Taken: a later run must not count the same pre-pass again.
+        assert_eq!(take_prepass_usage(), [0; 4]);
+    }
 
     #[test]
     fn run_delta_reports_per_run_not_cumulative() {

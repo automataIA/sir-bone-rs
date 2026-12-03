@@ -177,6 +177,17 @@ pub fn spend_cap() -> Option<u64> {
         .filter(|&m| m > 0)
 }
 
+/// Whether a finished background job wakes the agent with a new turn
+/// (`jobs.auto_wake`, default `true`; set `false` to only show the ✓/✗ block).
+pub fn jobs_auto_wake() -> bool {
+    auto_wake_from(section("jobs").as_ref())
+}
+
+fn auto_wake_from(jobs: Option<&Value>) -> bool {
+    jobs.and_then(|s| s.get("auto_wake")?.as_bool())
+        .unwrap_or(true)
+}
+
 /// REPL color theme name (`cli.theme` string: `dark`/`light`/`none`), with the
 /// project file's `cli` section replacing the global one. `SIRBONE_THEME` and
 /// `NO_COLOR` take precedence over this (see `render::ColorTheme::load`).
@@ -322,6 +333,16 @@ fn merge_objects(mut base: Value, overlay: Value) -> Value {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn jobs_auto_wake_defaults_on_and_honours_opt_out() {
+        assert!(auto_wake_from(None));
+        assert!(auto_wake_from(Some(&json!({}))));
+        assert!(auto_wake_from(Some(&json!({"auto_wake": true}))));
+        assert!(!auto_wake_from(Some(&json!({"auto_wake": false}))));
+        // Non-bool junk falls back to the default rather than disabling it.
+        assert!(auto_wake_from(Some(&json!({"auto_wake": "no"}))));
+    }
 
     #[test]
     fn atomic_writer_replaces_a_complete_json_document() {

@@ -33,6 +33,7 @@ docs/
 bench/
 .playwright-cli/
 info/
+scripts/
 target-bench/
 sirbone-lab/
 
@@ -50,6 +51,7 @@ docs/*
 !docs/STATUS.md
 !docs/TESTING.md
 !docs/SEALED_EVALUATOR_RUNBOOK.md
+!docs/SIM.json
 
 # Python cache artifacts can appear inside otherwise-whitelisted fixture trees.
 __pycache__/
@@ -77,3 +79,6 @@ bench/*
 !LICENSE*
 !NOTICE
 !playground/repl_tasks.sh
+
+.vscode/
+docs-site/vendor/ratatui-markdown/Cargo.lock

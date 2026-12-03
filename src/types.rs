@@ -175,7 +175,19 @@ pub enum AgentEvent {
     },
     TurnEnd,
     Cancelled,
+    /// A message the user typed mid-run reached the model. `interrupted` = it
+    /// aborted the LLM stream in flight (the partial reply was dropped).
+    Steered {
+        text: String,
+        interrupted: bool,
+    },
     Error(String),
+    /// An event of a subagent, forwarded to the parent's UI. `parent` is the id
+    /// of the `agent` tool call that spawned it.
+    Subagent {
+        parent: String,
+        event: Box<AgentEvent>,
+    },
     /// Out-of-band status line that is *not* a failure — e.g. the verification
     /// oracle reporting green/retry. `level` lets the renderer colour it (green
     /// success, amber progress) instead of the red reserved for `Error`.

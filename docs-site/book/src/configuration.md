@@ -86,9 +86,26 @@ edits. It never approves an operation automatically.
     "pre_tool_use": [{"match": "bash", "command": "./policy-check"}],
     "post_tool_use": {"*.py": "python -m ruff check ."},
     "tusk": [{"match": "*", "command": "./redact-secrets"}],
-    "stop": ["./completion-invariant"]
+    "stop": ["./completion-invariant"],
+    "notify": ["paplay /usr/share/sounds/freedesktop/stereo/complete.oga"]
   }
 }
+```
+
+### `notify`
+
+Fire-and-forget commands for an attention signal such as a sound. They run
+when a top-level run ends (`SIRBONE_NOTIFY_EVENT=done`, success or error) and
+when a permission or `ask_user` prompt waits for the user
+(`SIRBONE_NOTIFY_EVENT=attention`). Subagents never fire `done`; their prompts
+fire `attention` once, through the parent. Output is discarded and the agent
+never waits for the command, so the hook cannot change the run.
+
+```sh
+case "$SIRBONE_NOTIFY_EVENT" in
+  done) paplay /usr/share/sounds/Pop/stereo/notification/complete.oga ;;
+  attention) paplay /usr/share/sounds/Pop/stereo/notification/message.oga ;;
+esac
 ```
 
 ### `pre_tool_use` exit codes

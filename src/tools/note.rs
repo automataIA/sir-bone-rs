@@ -79,6 +79,18 @@ impl NoteStore {
         lock_or_recover(&self.0).plan_mode = false;
     }
 
+    /// Drop the note at a task boundary. The note is per-task working memory:
+    /// carrying it into the next prompt would re-inject stale content as a
+    /// `<working_notes>` block on every turn of the new task (src/agent/state.rs),
+    /// inflating context with content the model itself believed obsolete.
+    /// Plan contracts re-seed via `start_plan`; localization seeds via `seed`,
+    /// both called by the front-ends at submit time — after this clear.
+    pub fn clear(&self) {
+        let mut state = lock_or_recover(&self.0);
+        state.content = String::new();
+        state.plan_mode = false;
+    }
+
     /// Set the note only if currently empty. In Plan mode, localization is
     /// appended as bounded context so it cannot overwrite the contract.
     pub fn seed(&self, s: String) {
@@ -313,5 +325,19 @@ mod tests {
         assert!(note.contains("## Obiettivo\nx"));
         assert!(note.contains("## Contesto localizzato\nsrc/parser.rs"));
         assert!(note.chars().count() <= MAX_NOTE_CHARS);
+    }
+
+    #[test]
+    fn clear_resets_content_and_plan_mode_for_the_next_task() {
+        let store = NoteStore::default();
+        store.start_plan("old task");
+        assert!(!store.get().trim().is_empty());
+        assert!(store.plan_mode());
+        store.clear();
+        assert!(store.get().trim().is_empty());
+        assert!(!store.plan_mode());
+        // A fresh task seeds cleanly afterwards.
+        store.seed("LOCALIZATION:\nsrc/agent.rs".into());
+        assert_eq!(store.get(), "LOCALIZATION:\nsrc/agent.rs");
     }
 }

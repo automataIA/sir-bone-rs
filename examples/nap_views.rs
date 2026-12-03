@@ -18,13 +18,22 @@ async fn main() -> anyhow::Result<()> {
         std::env::set_current_dir(repo)?;
         let mut args = step["args"].clone();
         args["raw"] = true.into();
-        let raw = GrepTool.call(args.clone()).await.unwrap_or_else(|e| e.to_string());
+        let raw = GrepTool
+            .call(args.clone())
+            .await
+            .unwrap_or_else(|e| e.to_string());
         args["raw"] = false.into();
-        let routed = GrepTool.call(args.clone()).await.unwrap_or_else(|e| e.to_string());
+        let routed = GrepTool
+            .call(args.clone())
+            .await
+            .unwrap_or_else(|e| e.to_string());
         args["raw"] = true.into();
         args["max_results"] = 1_000_000.into();
         let full = GrepTool.call(args).await.unwrap_or_else(|e| e.to_string());
-        println!("{}", serde_json::json!({"raw": raw, "routed": routed, "full": full}));
+        println!(
+            "{}",
+            serde_json::json!({"raw": raw, "routed": routed, "full": full})
+        );
     }
     Ok(())
 }

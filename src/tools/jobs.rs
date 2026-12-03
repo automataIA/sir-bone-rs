@@ -30,6 +30,20 @@ pub struct Job {
     pub progress: Option<f32>,
     /// How far into the log `poll_progress` has scanned.
     pub log_offset: u64,
+    /// Inherited from a dead sirbone via `restore_orphans`, not launched by this
+    /// session — its completion is shown but must never wake the agent.
+    pub adopted: bool,
+}
+
+/// A job whose completion has just been surfaced by `take_finished_jobs`.
+pub struct FinishedJob {
+    pub id: u32,
+    pub command: String,
+    pub exit: Option<i32>,
+    pub elapsed: Duration,
+    pub log_path: PathBuf,
+    /// See `Job::adopted`.
+    pub adopted: bool,
 }
 
 /// On-disk form of a running job, in `registry-<sirbone pid>.json`. A later
@@ -74,13 +88,13 @@ impl Default for JobStore {
     }
 }
 
-fn exit_path(log: &Path) -> PathBuf {
+pub fn exit_path(log: &Path) -> PathBuf {
     log.with_extension("exit")
 }
 
 /// `Some(code)` when the sentinel exists (code `None` if unparsable), `None`
 /// when the job hasn't written it yet.
-fn read_exit_file(p: &Path) -> Option<Option<i32>> {
+pub fn read_exit_file(p: &Path) -> Option<Option<i32>> {
     std::fs::read_to_string(p)
         .ok()
         .map(|s| s.trim().parse::<i32>().ok())
@@ -88,7 +102,7 @@ fn read_exit_file(p: &Path) -> Option<Option<i32>> {
 
 /// Liveness via procfs (Linux/WSL — sirbone's targets). A recycled pid can
 /// false-positive; the `.exit` sentinel remains the authoritative signal.
-fn pid_alive(pid: u32) -> bool {
+pub fn pid_alive(pid: u32) -> bool {
     Path::new(&format!("/proc/{pid}")).exists()
 }
 
@@ -177,6 +191,7 @@ impl JobStore {
             notified: false,
             progress: None,
             log_offset: 0,
+            adopted: false,
         });
         self.write_registry();
         self.watch_child(id, child);
@@ -279,6 +294,7 @@ impl JobStore {
                 notified: false,
                 progress: None,
                 log_offset: 0,
+                adopted: true,
             });
         }
         if still_running {
@@ -374,14 +390,30 @@ impl JobStore {
     /// Newly finished jobs as `(id, command, exit_code, wall_time)`, marking
     /// them notified so each completion is surfaced exactly once.
     pub fn take_finished(&self) -> Vec<(u32, String, Option<i32>, Duration)> {
+        self.take_finished_jobs()
+            .into_iter()
+            .map(|j| (j.id, j.command, j.exit, j.elapsed))
+            .collect()
+    }
+
+    /// Like `take_finished`, with the log path and the `adopted` flag the UI
+    /// needs to decide whether to wake the agent.
+    pub fn take_finished_jobs(&self) -> Vec<FinishedJob> {
         let mut st = lock_or_recover(&self.state);
         st.jobs
             .iter_mut()
             .filter(|j| j.done.is_some() && !j.notified)
             .map(|j| {
                 j.notified = true;
-                let (code, dur) = j.done.expect("filtered on done");
-                (j.id, j.command.clone(), code, dur)
+                let (exit, elapsed) = j.done.expect("filtered on done");
+                FinishedJob {
+                    id: j.id,
+                    command: j.command.clone(),
+                    exit,
+                    elapsed,
+                    log_path: j.log_path.clone(),
+                    adopted: j.adopted,
+                }
             })
             .collect()
     }
@@ -488,7 +520,7 @@ fn parse_progress(text: &str) -> Option<f32> {
     last.map(|(_, p)| p)
 }
 
-fn tail_of_file(path: &Path, n: usize) -> String {
+pub(crate) fn tail_of_file(path: &Path, n: usize) -> String {
     let Ok(content) = std::fs::read_to_string(path) else {
         return String::new();
     };
@@ -616,23 +648,32 @@ mod tests {
             "both orphans classified as done"
         );
 
-        let mut finished = store.take_finished();
-        finished.sort_by_key(|(id, ..)| *id);
+        let mut finished = store.take_finished_jobs();
+        finished.sort_by_key(|j| j.id);
         assert_eq!(finished.len(), 2);
         assert_eq!(
-            (finished[0].0, finished[0].2),
+            (finished[0].id, finished[0].exit),
             (1, Some(0)),
             "sentinel exit code"
         );
         assert_eq!(
-            (finished[1].0, finished[1].2),
+            (finished[1].id, finished[1].exit),
             (2, None),
             "no sentinel → exit unknown"
         );
+        // Adopted orphans are flagged so the UI never auto-wakes the agent for them.
+        assert!(finished.iter().all(|j| j.adopted));
         // Adopted registry consumed; new ids continue past the adopted ones.
         assert!(!dir.path().join("registry-4009999990.json").exists());
         let (id, _) = store.spawn("true").unwrap();
         assert_eq!(id, 3);
+        wait_done(&store).await;
+        let own = store.take_finished_jobs();
+        assert_eq!(own.len(), 1);
+        assert!(
+            !own[0].adopted,
+            "a job spawned by this session is not adopted"
+        );
     }
 
     #[tokio::test]

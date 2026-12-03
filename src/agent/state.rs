@@ -55,6 +55,13 @@ async fn completion_retry(ctx: &AgentContext, spent: &mut usize) -> Option<Strin
 
 #[instrument(skip_all, fields(model = %ctx.model))]
 pub async fn run(ctx: &mut AgentContext) -> Result<()> {
+    let result = run_loop(ctx).await;
+    // Fires on success and on error alike: either way the user is needed now.
+    ctx.hooks.notify("done");
+    result
+}
+
+async fn run_loop(ctx: &mut AgentContext) -> Result<()> {
     // Greeting / meta-question short-circuit: a pure chit-chat message is
     // answered in a single minimal turn (no tools, no full system prompt)
     // instead of spinning up the task workflow. Saves the whole prompt + tool
@@ -70,6 +77,10 @@ pub async fn run(ctx: &mut AgentContext) -> Result<()> {
     let mut jev_detector = super::jev::LoopDetector::from_env();
     let mut state = AgentState::Idle;
     loop {
+        // The model was about to finish but the user spoke meanwhile: keep going.
+        if matches!(state, AgentState::Done) && deliver_steering(ctx, false).await {
+            state = AgentState::Idle;
+        }
         // Count LLM turns (the Idle→run_turn transition); cap them when opted in.
         if matches!(state, AgentState::Idle) {
             steps += 1;
@@ -226,7 +237,11 @@ pub async fn run(ctx: &mut AgentContext) -> Result<()> {
                 if let Some(detector) = jev_detector.as_mut() {
                     detector.nudge(&mut ctx.messages).await;
                 }
-                next
+                if deliver_steering(ctx, false).await {
+                    AgentState::Idle
+                } else {
+                    next
+                }
             }
         };
 
@@ -262,6 +277,26 @@ pub async fn run(ctx: &mut AgentContext) -> Result<()> {
 /// large for reasons compaction cannot fix (one enormous tool result in the
 /// kept window) surfaces its error instead of looping.
 const OVERFLOW_MAX_RECOVERIES: usize = 2;
+
+/// Move the user's mid-run messages into the transcript as one user turn.
+/// Called only between LLM calls, where every provider accepts a user message
+/// (after a tool batch the Anthropic serializer folds it behind the results).
+/// After a cancel the inbox is left for the front-end to recover.
+async fn deliver_steering(ctx: &mut AgentContext, interrupted: bool) -> bool {
+    if ctx.cancel.is_cancelled() {
+        return false;
+    }
+    let text = ctx.steering.take().join("\n\n");
+    if text.is_empty() {
+        return false;
+    }
+    ctx.messages.push(Message::user(text.clone()));
+    ctx.events
+        .send(AgentEvent::Steered { text, interrupted })
+        .await
+        .ok();
+    true
+}
 
 /// True when the transcript is still over the compaction threshold.
 fn over_threshold(ctx: &AgentContext, context_window: usize) -> bool {
@@ -433,9 +468,14 @@ async fn read_only_prepass(
     system: &str,
     cancel: &CancellationToken,
 ) -> Option<String> {
-    // Silent: drain events into a dummy channel (like compaction).
+    // Silent: drain events into a private channel (like compaction), keeping
+    // only the LLM usage so the run's totals include the pre-pass.
     let (tx, mut rx) = mpsc::channel(64);
-    tokio::spawn(async move { while rx.recv().await.is_some() {} });
+    tokio::spawn(async move {
+        while let Some(ev) = rx.recv().await {
+            crate::telemetry::add_prepass(super::subagent::usage_of(&ev));
+        }
+    });
 
     let mut ctx = AgentContext {
         model: model.to_string(),
@@ -460,6 +500,7 @@ async fn read_only_prepass(
         stream_rules: Default::default(),
         compacted_files: Vec::new(),
         last_request: None,
+        steering: Default::default(),
     };
 
     let mut state = AgentState::Idle;
@@ -571,10 +612,19 @@ pub(crate) async fn run_turn(ctx: &mut AgentContext) -> Result<AgentState> {
             .chain(ctx.messages.iter())
             .collect();
 
+        // Per-stream token: the run's cancel reaches it, and so does a steering
+        // interrupt — which must abort this stream without ending the run.
+        let stream = ctx.steering.open_stream(&ctx.cancel);
         let result = ctx
             .client
-            .run_turn(&messages, &ctx.tools, &ctx.events, &ctx.cancel)
-            .await?;
+            .run_turn(&messages, &ctx.tools, &ctx.events, &stream)
+            .await;
+        ctx.steering.close_stream();
+        let result = result?;
+        let interrupted = stream.is_cancelled() && !ctx.cancel.is_cancelled();
+        if stream.is_cancelled() && !interrupted {
+            ctx.events.send(AgentEvent::Cancelled).await.ok();
+        }
 
         // Accumulate session token spend (Feature C). Prefer the provider's real
         // usage; fall back to the estimate when it reports none (local/odd
@@ -599,6 +649,12 @@ pub(crate) async fn run_turn(ctx: &mut AgentContext) -> Result<AgentState> {
             }
         }
 
+        if interrupted {
+            // The partial reply is dropped, like a tripped stream rule's; the
+            // correction is in the transcript and the turn restarts.
+            deliver_steering(ctx, true).await;
+            continue;
+        }
         let Some(name) = result.tripped_rule.clone() else {
             break result;
         };
@@ -687,6 +743,7 @@ async fn handle_ask_user(ctx: &mut AgentContext, tc: &ToolCall) -> (String, bool
             allow_free_text: true,
             kind: PromptKind::Question,
         };
+        ctx.hooks.notify("attention");
         bridge.ask.send(prompt).await.ok();
         let reply = bridge.reply.recv().await.unwrap_or_default();
         vec![crate::agent::PromptAnswer {
@@ -717,6 +774,7 @@ async fn handle_ask_user(ctx: &mut AgentContext, tc: &ToolCall) -> (String, bool
                 questions: prompt_questions,
             },
         };
+        ctx.hooks.notify("attention");
         bridge.ask.send(prompt).await.ok();
         bridge.reply.recv().await.unwrap_or_default().answers
     };
@@ -758,8 +816,26 @@ async fn handle_ask_user(ctx: &mut AgentContext, tc: &ToolCall) -> (String, bool
     }
 }
 
+/// Execute one tool batch. `agent` calls (subagents) run after the rest of the
+/// batch, in parallel among themselves; only a registry that carries the tool
+/// delegates, so a child (whose registry never does) cannot nest.
+pub(super) async fn run_tools(
+    tool_calls: Vec<ToolCall>,
+    ctx: &mut AgentContext,
+) -> Result<AgentState> {
+    let delegates = ctx.tools.contains(super::subagent::TOOL);
+    let (agents, rest): (Vec<_>, Vec<_>) = tool_calls
+        .into_iter()
+        .partition(|tc| delegates && tc.name == super::subagent::TOOL);
+    let state = run_plain_tools(rest, ctx).await?;
+    if !agents.is_empty() {
+        super::subagent::run_batch(agents, ctx).await;
+    }
+    Ok(state)
+}
+
 #[instrument(skip_all, fields(n_tools = tool_calls.len()))]
-async fn run_tools(tool_calls: Vec<ToolCall>, ctx: &mut AgentContext) -> Result<AgentState> {
+async fn run_plain_tools(tool_calls: Vec<ToolCall>, ctx: &mut AgentContext) -> Result<AgentState> {
     // Sequential permission pass: decide each tool call before any parallel
     // execution begins.
     let mut approved: Vec<ToolCall> = Vec::new();
@@ -859,6 +935,7 @@ async fn run_tools(tool_calls: Vec<ToolCall>, ctx: &mut AgentContext) -> Result<
                             suggested_glob: glob.clone(),
                         },
                     };
+                    ctx.hooks.notify("attention");
                     bridge.ask.send(prompt).await.ok();
                     let reply = bridge.reply.recv().await.unwrap_or_default();
                     match reply.index {
@@ -1100,7 +1177,7 @@ fn mutates_workspace(tc: &ToolCall, tools: &ToolRegistry) -> bool {
 }
 
 /// First user message of the transcript — the snapshot label.
-fn last_user_prompt(messages: &[Message]) -> String {
+pub(super) fn last_user_prompt(messages: &[Message]) -> String {
     messages
         .iter()
         .rev()

@@ -93,6 +93,18 @@ fn to_anthropic_request(
                         _ => {}
                     }
                 }
+                // Right after tool results (a mid-run steer, an injected note):
+                // fold into that user message, behind the `tool_result` blocks —
+                // the API requires them first and strict role alternation.
+                if let Some(arr) = anthro_msgs
+                    .last_mut()
+                    .filter(|last| last["role"] == "user")
+                    .and_then(|last| last["content"].as_array_mut())
+                    .filter(|arr| arr.iter().any(|b| b["type"] == "tool_result"))
+                {
+                    arr.extend(blocks);
+                    continue;
+                }
                 if blocks.len() == 1 && blocks[0]["type"] == "text" {
                     // Simple text-only message — keep as plain string for compat
                     anthro_msgs.push(serde_json::json!({
@@ -469,7 +481,6 @@ impl LlmClient for AnthropicClient {
         // Resolve the loop outcome; Done falls through to message assembly.
         match outcome {
             Outcome::Cancelled => {
-                events.send(AgentEvent::Cancelled).await.ok();
                 let text = text_parts.join("");
                 return Ok(TurnResult {
                     assistant_message: Message::assistant(text),
@@ -984,6 +995,39 @@ mod tests {
         assert_eq!(m[0]["content"][0]["type"], "text");
         assert_eq!(m[0]["content"][0]["text"], "hello");
         assert_eq!(m[0]["content"][0]["cache_control"]["type"], "ephemeral");
+    }
+
+    #[test]
+    fn steer_text_folds_behind_tool_results() {
+        // A steering message lands right after the tool results; Anthropic wants
+        // one user message with every `tool_result` first, then the text.
+        let msgs = [
+            Message::user("go"),
+            Message {
+                role: Role::Assistant,
+                injected: false,
+                content: vec![ContentBlock::ToolUse {
+                    id: "t1".into(),
+                    name: "read".into(),
+                    input: json!({}),
+                }],
+            },
+            Message::tool_result("t1", "RESULT", false),
+            Message::user("stop, wrong file"),
+        ];
+        let body = to_anthropic_request(
+            &msgs.iter().collect::<Vec<_>>(),
+            &ToolRegistry::new(),
+            "m",
+            None,
+            false,
+        );
+        let m = body["messages"].as_array().unwrap();
+        assert_eq!(m.len(), 3, "no consecutive user messages");
+        let last = m[2]["content"].as_array().unwrap();
+        assert_eq!(last[0]["type"], "tool_result");
+        assert_eq!(last[1]["type"], "text");
+        assert_eq!(last[1]["text"], "stop, wrong file");
     }
 
     #[test]

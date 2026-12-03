@@ -1,6 +1,5 @@
 ---
 source: src/tui/run.rs
-assertion_line: 2230
 expression: render(&mut app)
 ---
 "┌ settings ────────────────────────────────────────────────────────────────────┐"
@@ -11,6 +10,7 @@ expression: render(&mut app)
 "│     Oracle gate:  OFF                                                        │"
 "│     Quota window bar:  ON                                                    │"
 "│     Thinking budget:  off                                                    │"
+"│     Subagent model:  (main model)                                            │"
 "│     Skills                                                                   │"
 "│     MCP                                                                      │"
 "│                                                                              │"
@@ -18,7 +18,6 @@ expression: render(&mut app)
 "│    anthropic · claude-opus                                                   │"
 "│                                                                              │"
 "│  ↑↓ move · ←/→/space toggle · esc → chat                                     │"
-"│                                                                              │"
 "│                                                                              │"
 "│                                                                              │"
 "│                                                                              │"

@@ -192,7 +192,7 @@ impl TypedTool for CodeMapTool {
                         &symbol,
                         crate::ablate::code_map_lines_disabled(),
                         &structure::declarations(&index, &symbol),
-                    ))
+                    ) + &vendored_note(&root, &structure::vendored_references(&root, &symbol)))
                 }
                 Op::Callers => {
                     let symbol = require_symbol("callers")?;
@@ -481,8 +481,21 @@ fn render_refs_legacy(root: &Path, hits: &[structure::RefLines], symbol: &str) -
     format!("{} file(s) reference `{symbol}`:\n{body}{tail}", hits.len())
 }
 
+/// Footer naming vendored/minified files that also match but were left out of
+/// the listing ([`structure::is_vendored`]) — excluded as noise, never silently.
+fn vendored_note(root: &Path, hits: &[PathBuf]) -> String {
+    if hits.is_empty() {
+        return String::new();
+    }
+    let list: String = hits.iter().map(|p| format!(" {}", rel(root, p))).collect();
+    format!(
+        "\n{} vendored/minified file(s) also match, not listed:{list}\n",
+        hits.len()
+    )
+}
+
 fn render_callers(root: &Path, c: &structure::Callers, symbol: &str) -> String {
-    if c.defined_in.is_empty() && c.referenced_by.is_empty() {
+    if c.defined_in.is_empty() && c.referenced_by.is_empty() && c.name_only_by.is_empty() {
         return format!("`{symbol}` is not defined or referenced in any indexed file");
     }
     let defined = if c.defined_in.is_empty() {
@@ -493,15 +506,15 @@ fn render_callers(root: &Path, c: &structure::Callers, symbol: &str) -> String {
             .iter()
             .map(|p| format!(" {}", rel(root, p)))
             .collect();
-        let warn = if c.defined_in.len() > 1 {
-            "  ⚠ defined in multiple files — callers resolved by name only\n"
-        } else {
-            ""
-        };
-        format!("  defined in:{files}\n{warn}")
+        format!("  defined in:{files}\n")
     };
     let callers = if c.referenced_by.is_empty() {
-        "  callers: none (no other indexed file references it)\n".to_string()
+        let none = "  callers: none";
+        if c.name_only_by.is_empty() {
+            format!("{none} (no other indexed file references it)\n")
+        } else {
+            format!("{none} as a free reference\n")
+        }
     } else {
         let list: String = c
             .referenced_by
@@ -513,7 +526,25 @@ fn render_callers(root: &Path, c: &structure::Callers, symbol: &str) -> String {
             c.referenced_by.len()
         )
     };
-    format!("`{symbol}`:\n{defined}{callers}")
+    let name_only = if c.name_only_by.is_empty() {
+        String::new()
+    } else {
+        let list: String = c
+            .name_only_by
+            .iter()
+            .map(|p| format!("    {}\n", rel(root, p)))
+            .collect();
+        format!(
+            "  method/qualified uses ({} file(s) — `.{symbol}` / `Type::{symbol}`, receiver not resolved):\n{list}",
+            c.name_only_by.len()
+        )
+    };
+    let verify = if c.defined_in.len() > 1 || !c.name_only_by.is_empty() {
+        format!("  ⚠ name-only match, not a call graph — confirm with `grep -nw {symbol}`\n")
+    } else {
+        String::new()
+    };
+    format!("`{symbol}`:\n{defined}{callers}{name_only}{verify}")
 }
 
 fn render_callees(root: &Path, deps: &[(String, PathBuf)], symbol: &str) -> String {
@@ -961,6 +992,22 @@ mod tests {
             callers.contains("b.rs"),
             "type usage of Foo not reported: {callers}"
         );
+        assert!(!callers.contains("⚠"), "single def, free refs: {callers}");
+
+        std::fs::write(root.join("c.rs"), "pub fn go() { x.alpha(); }").unwrap();
+        let methods = tool
+            .run(CodeMapInput {
+                op: Op::Callers,
+                symbol: Some("alpha".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(
+            methods.contains("method/qualified uses (1 file(s)") && methods.contains("c.rs"),
+            "method caller hidden: {methods}"
+        );
+        assert!(methods.contains("grep -nw alpha"), "{methods}");
 
         let callees = tool
             .run(CodeMapInput {

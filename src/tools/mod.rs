@@ -257,6 +257,19 @@ impl ToolRegistry {
         self.tools.is_empty()
     }
 
+    /// True if a tool named `name` is registered.
+    pub fn contains(&self, name: &str) -> bool {
+        self.tools.contains_key(name)
+    }
+
+    /// Replace every registered tool with `wrap(tool)` (e.g. the subagent
+    /// file-lease guard). Names are unchanged.
+    pub fn wrap_all(&mut self, wrap: impl Fn(Arc<dyn DynTool>) -> Arc<dyn DynTool>) {
+        for tool in self.tools.values_mut() {
+            *tool = wrap(tool.clone());
+        }
+    }
+
     /// Drop tools named in `SIRBONE_DISABLE` (feature-audit ablation). No-op when
     /// the env var is unset, so shipped runs are unaffected.
     pub fn apply_ablation(&mut self) {
@@ -281,6 +294,7 @@ pub fn read_only_registry() -> ToolRegistry {
     t
 }
 
+pub mod agent;
 pub mod ask_user;
 pub mod bash;
 pub mod code_map;
@@ -303,6 +317,7 @@ pub mod web_fetch;
 pub mod web_search;
 pub mod write;
 
+pub use agent::AgentTool;
 pub use ask_user::{AskUserRoundTool, AskUserTool};
 pub use bash::BashTool;
 pub use code_map::CodeMapTool;

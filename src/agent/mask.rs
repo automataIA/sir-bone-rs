@@ -115,9 +115,31 @@ fn is_nav(name: &str, input: &Value) -> bool {
 /// because a wrong guess here costs a re-read, not a permission bypass.
 fn is_readonly_bash(cmd: &str) -> bool {
     const NAV: &[&str] = &[
-        "ls", "cat", "head", "tail", "wc", "grep", "rg", "echo", "pwd", "sed -n", "awk", "find",
-        "nl", "sort", "uniq", "cut", "stat", "tree", "jq", "cd", "git show", "git grep",
-        "git log", "git diff", "git status",
+        "ls",
+        "cat",
+        "head",
+        "tail",
+        "wc",
+        "grep",
+        "rg",
+        "echo",
+        "pwd",
+        "sed -n",
+        "awk",
+        "find",
+        "nl",
+        "sort",
+        "uniq",
+        "cut",
+        "stat",
+        "tree",
+        "jq",
+        "cd",
+        "git show",
+        "git grep",
+        "git log",
+        "git diff",
+        "git status",
     ];
     let cmd = cmd
         .replace("2>/dev/null", "")
@@ -219,7 +241,9 @@ mod tests {
     #[test]
     fn readonly_bash_classifier() {
         assert!(is_readonly_bash("sed -n 1,20p src/a.rs"));
-        assert!(is_readonly_bash("cd x && grep -rn foo src 2>/dev/null | head"));
+        assert!(is_readonly_bash(
+            "cd x && grep -rn foo src 2>/dev/null | head"
+        ));
         assert!(!is_readonly_bash("sed -i s/a/b/ f"));
         assert!(!is_readonly_bash("cat a > b"));
         assert!(!is_readonly_bash("find . -delete"));

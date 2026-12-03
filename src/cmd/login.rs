@@ -24,7 +24,9 @@ pub async fn login_codex() -> Result<()> {
     println!("Opening the ChatGPT login page — choose ‘Sign in with ChatGPT’:\n\n  {url}\n");
     open_browser(&url);
     let callback_state = state.clone();
-    let code = match tokio::task::spawn_blocking(move || codex::wait_for_callback(&callback_state)).await {
+    let code = match tokio::task::spawn_blocking(move || codex::wait_for_callback(&callback_state))
+        .await
+    {
         Ok(Ok(code)) => code,
         _ => {
             println!("Automatic capture unavailable — paste here the URL the browser\nlanded on (http://localhost:1455/auth/callback?…), or the code:");
@@ -36,7 +38,10 @@ pub async fn login_codex() -> Result<()> {
     let auth = codex::exchange_code(&code, &verifier).await?;
     codex::save_auth(&auth)?;
     let path = config::codex_auth_path().context("HOME is not set")?;
-    println!("ChatGPT Plus/Pro login complete — credentials saved to {}.", path.display());
+    println!(
+        "ChatGPT Plus/Pro login complete — credentials saved to {}.",
+        path.display()
+    );
     Ok(())
 }
 
@@ -256,8 +261,11 @@ pub async fn list_models_for(provider: &str, base: Option<&str>) -> Result<()> {
     } else {
         Arc::new(OpenAiClient::new(&base, token, "probe"))
     };
-    let models = match tokio::time::timeout(std::time::Duration::from_secs(20), client.list_models())
-        .await
+    let models = match tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        client.list_models(),
+    )
+    .await
     {
         Ok(Ok(m)) => m,
         Ok(Err(e)) => anyhow::bail!("{}", redact_secrets(&e.to_string())),

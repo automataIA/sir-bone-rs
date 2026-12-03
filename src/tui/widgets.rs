@@ -5,7 +5,8 @@ use ratatui::{
     style::{Modifier, Style},
     text::{Line, Span},
     widgets::{
-        Block, Borders, Clear, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState, Wrap,
+        Block, BorderType, Borders, Clear, Paragraph, Scrollbar, ScrollbarOrientation,
+        ScrollbarState, Wrap,
     },
     Frame,
 };
@@ -341,6 +342,70 @@ pub fn out_preview_rows(
 /// Transient box for a tool that is still executing: name + IN + animated
 /// "running… 12s" row. Rendered each frame while the call is in flight and
 /// replaced by the final box on `ToolCallEnd`.
+/// One step a subagent took, shown nested under its `agent` tool box.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SubStep {
+    pub id: String,
+    pub name: String,
+    pub arg: String,
+    /// `Some(is_error)` once the step finished.
+    pub done: Option<bool>,
+}
+
+/// Steps shown per subagent box; older ones collapse into a count row.
+const SUBSTEPS_SHOWN: usize = 8;
+
+/// Nested rows for a subagent's steps: `↳ name arg  ✓`. `spinner` marks the
+/// running ones (live box); the final box passes `""` since nothing runs.
+pub fn subagent_rows(
+    steps: &[SubStep],
+    spinner: &str,
+    w: usize,
+    p: &Palette,
+) -> Vec<Line<'static>> {
+    let max = w.saturating_sub(12);
+    let hidden = steps.len().saturating_sub(SUBSTEPS_SHOWN);
+    let mut rows = Vec::with_capacity(steps.len().min(SUBSTEPS_SHOWN) + 1);
+    if hidden > 0 {
+        rows.push(tool_box_row(
+            "↳",
+            vec![Span::styled(
+                format!("… {hidden} earlier steps"),
+                styled(p.muted, false),
+            )],
+            w,
+            p,
+        ));
+    }
+    for s in &steps[hidden..] {
+        let text = format!("{} {}", s.name, s.arg.replace('\n', " "));
+        let text: String = if text.chars().count() > max {
+            format!(
+                "{}…",
+                text.chars().take(max.saturating_sub(1)).collect::<String>()
+            )
+        } else {
+            text
+        };
+        let (mark, color) = match s.done {
+            Some(false) => ("✓".to_string(), p.success),
+            Some(true) => ("✗".to_string(), p.err),
+            None => (spinner.to_string(), p.accent),
+        };
+        rows.push(tool_box_row(
+            "↳",
+            vec![
+                Span::styled(text, styled(p.muted, false)),
+                Span::raw(" "),
+                Span::styled(mark, styled(color, false)),
+            ],
+            w,
+            p,
+        ));
+    }
+    rows
+}
+
 pub fn running_tool_block(
     name: &str,
     input_text: &str,
@@ -652,6 +717,19 @@ impl PromptUi {
         true
     }
 
+    /// Number-key shortcut: focus row `digit - 1`. An option row confirms at
+    /// once; the "Other…" row starts editing instead. Out of range: no-op.
+    pub fn pick(&mut self, digit: usize) -> Option<PromptReply> {
+        let row = digit.checked_sub(1).filter(|r| *r < self.row_count())?;
+        self.selected = row;
+        self.input.clear();
+        if self.on_free_text() {
+            self.begin_edit();
+            return None;
+        }
+        self.confirm()
+    }
+
     pub fn push_char(&mut self, c: char) {
         if self.editing {
             self.input.push(c);
@@ -725,16 +803,45 @@ impl PromptUi {
     }
 }
 
+/// One option card's text: the bold label and the muted consequence line.
+/// `ask_user` options arrive as `label — description`; permission rows get a
+/// description here, from what the agent loop does with each answer.
+fn option_parts(ui: &PromptUi, row: usize, label: &str) -> (String, String) {
+    let is_perm = matches!(ui.prompt.kind, PromptKind::Permission { .. });
+    let is_free = ui.allow_free_text() && row == ui.options().len();
+    match (is_perm, is_free, row) {
+        (true, true, _) => (
+            "Deny with feedback…".into(),
+            "block it and tell the model what to do instead".into(),
+        ),
+        (false, true, _) => ("Other…".into(), "type your own answer".into()),
+        (true, false, 0) => (label.into(), "run this call; ask again next time".into()),
+        (true, false, 1) => (
+            label.into(),
+            format!("save rule {} · e edits it", ui.allow_glob()),
+        ),
+        (true, false, 2) => (
+            label.into(),
+            "block it; the model must find another way".into(),
+        ),
+        _ => label
+            .split_once(" — ")
+            .map_or((label.into(), String::new()), |(l, d)| (l.into(), d.into())),
+    }
+}
+
 /// Centered multi-choice dialog for a pending [`Prompt`] (permission gate or an
 /// `ask_user` question). Shared by the real TUI and the mock so the two can't
-/// drift. Navigate with ↑/↓, Enter confirms, `e` edits the focused editable row,
-/// Esc cancels.
+/// drift. Each choice is a rounded card — number, label, consequence — with the
+/// focused card in the accent colour; "Other…" is a card holding the text
+/// input. Falls back to one line per choice when the cards do not fit. Keys:
+/// 1-9 pick, ↑/↓ move, Enter confirms, `e` edits, Esc cancels.
 pub fn render_prompt_dialog(f: &mut Frame, ui: &PromptUi, p: &Palette) {
     let area = f.area();
-    let pw = (area.width * 3 / 5).clamp(34, 100);
+    let pw = (area.width * 3 / 5).clamp(40, 100).min(area.width);
     let inner_w = pw.saturating_sub(4) as usize;
     let is_perm = matches!(ui.prompt.kind, PromptKind::Permission { .. });
-    let border = if is_perm { p.err } else { p.accent };
+    let frame_color = if is_perm { p.err } else { p.accent };
 
     let title = ui
         .active_question()
@@ -743,71 +850,181 @@ pub fn render_prompt_dialog(f: &mut Frame, ui: &PromptUi, p: &Palette) {
         .active_question()
         .and_then(|question| question.detail.as_ref())
         .or(ui.prompt.detail.as_ref());
-    let options = ui.options();
-    let allow_free_text = ui.allow_free_text();
-    let mut lines = vec![Line::from(Span::styled(
-        format!(" {title}"),
-        styled(p.muted, false),
-    ))];
+
+    let mut head = Vec::new();
+    for l in wrap_text(title, inner_w) {
+        head.push(Line::from(Span::styled(
+            format!(" {l}"),
+            styled(p.fg, true),
+        )));
+    }
+    // Permission detail is the command/path: a code-style block with a rail.
     if let Some(detail) = detail {
-        for l in wrap_text(detail, inner_w) {
-            lines.push(Line::from(Span::styled(
-                format!("   {l}"),
-                styled(p.fg, true),
-            )));
-        }
-    }
-    lines.push(Line::default());
-
-    // Option rows, then the optional "Other…" free-text row.
-    let n_opts = options.len();
-    let labels = options
-        .iter()
-        .cloned()
-        .chain(allow_free_text.then(|| "Other…".to_string()));
-    for (row, label) in labels.enumerate() {
-        let focused = row == ui.selected;
-        let marker = if focused { " ❯ " } else { "   " };
-        let is_free = allow_free_text && row == n_opts;
-        let allow_always = is_perm && row == 1;
-
-        let mut spans = vec![
-            Span::styled(marker, styled(p.accent, true)),
-            Span::styled(label, styled(if focused { p.fg } else { p.muted }, focused)),
-        ];
-        // Show the (editable) glob on the Allow-always row.
-        if allow_always {
-            spans.push(Span::styled(
-                format!("  {}", ui.allow_glob()),
-                styled(p.success, false),
-            ));
-        }
-        // Show the live edit buffer under focus.
-        if focused && ui.editing && is_free {
-            spans.push(Span::styled(format!("  {}▏", ui.input), styled(p.fg, true)));
-        } else if focused && ui.editing && allow_always {
-            // Replace the static glob with the live buffer + cursor.
-            spans.truncate(2);
-            spans.push(Span::styled(
-                format!("  {}▏", ui.input),
-                styled(p.success, true),
-            ));
-        }
-        lines.push(Line::from(spans));
-    }
-
-    lines.push(Line::default());
-    let hint = if ui.editing {
-        "enter save · esc cancel edit"
-    } else if let PromptKind::QuestionRound { questions } = &ui.prompt.kind {
-        if ui.round_index + 1 == questions.len() {
-            "↑↓ move · enter submit round · e edit · esc cancel"
+        head.push(Line::default());
+        let (rail, color) = if is_perm {
+            ("▎ ", p.success)
         } else {
-            "↑↓ move · enter next question · e edit · esc cancel"
+            ("  ", p.muted)
+        };
+        for l in wrap_text(detail, inner_w.saturating_sub(3)) {
+            head.push(Line::from(vec![
+                Span::styled(format!(" {rail}"), styled(p.border, false)),
+                Span::styled(l, styled(color, is_perm)),
+            ]));
         }
-    } else {
-        "↑↓ move · enter confirm · e edit · esc cancel"
+    }
+    head.push(Line::default());
+
+    let n_opts = ui.options().len();
+    let rows: Vec<(String, String)> = ui
+        .options()
+        .iter()
+        .map(String::as_str)
+        .chain(ui.allow_free_text().then_some(""))
+        .enumerate()
+        .map(|(row, label)| option_parts(ui, row, label))
+        .collect();
+    let is_free = |row: usize| ui.allow_free_text() && row == n_opts;
+    // The live buffer: the free-text answer, or the Allow-always glob edit.
+    let typed = |row: usize| -> Option<String> {
+        let editing_here = row == ui.selected && ui.editing;
+        match (is_free(row), is_perm && row == 1, editing_here) {
+            (true, _, true) | (_, true, true) => Some(format!("{}▏", ui.input)),
+            (true, _, false) => Some(String::new()),
+            _ => None,
+        }
     };
+
+    // Card layout: `  ╭──╮` / `  │ n  label │` / `  │    desc  │` / `  ╰──╯`.
+    let card_w = inner_w.saturating_sub(2).max(10);
+    let text_w = card_w.saturating_sub(7);
+    let mut cards = Vec::new();
+    for (row, (label, desc)) in rows.iter().enumerate() {
+        let focused = row == ui.selected;
+        let edge = styled(if focused { p.accent } else { p.border }, focused);
+        let num = if row < 9 {
+            format!("{}", row + 1)
+        } else {
+            " ".into()
+        };
+        let pad = |s: &str| " ".repeat(text_w.saturating_sub(s.chars().count()));
+        let body = |lead: Span<'static>, text: String, style: Style| -> Line<'static> {
+            Line::from(vec![
+                Span::styled("  │ ", edge),
+                lead,
+                Span::styled(text.clone(), style),
+                Span::raw(pad(&text)),
+                Span::styled(" │", edge),
+            ])
+        };
+        cards.push(Line::from(Span::styled(
+            format!("  ╭{}╮", "─".repeat(card_w.saturating_sub(2))),
+            edge,
+        )));
+        let label_style = styled(if focused { p.accent } else { p.fg }, true);
+        for (i, l) in wrap_text(label, text_w).into_iter().enumerate() {
+            let lead = if i == 0 { num.clone() } else { " ".into() };
+            cards.push(body(
+                Span::styled(format!("{lead}  "), styled(p.muted, false)),
+                l,
+                label_style,
+            ));
+        }
+        if !desc.is_empty() {
+            for l in wrap_text(desc, text_w) {
+                cards.push(body(Span::raw("   "), l, styled(p.muted, false)));
+            }
+        }
+        if let Some(buf) = typed(row) {
+            let shown = if buf.is_empty() {
+                "type here (e)".to_string()
+            } else {
+                buf
+            };
+            let tail: String = {
+                let n = shown.chars().count();
+                shown.chars().skip(n.saturating_sub(text_w)).collect()
+            };
+            let style = if ui.editing && focused {
+                styled(p.fg, true)
+            } else {
+                styled(p.muted, false)
+            };
+            cards.push(body(
+                Span::styled(" › ", styled(p.accent, false)),
+                tail,
+                style,
+            ));
+        }
+        cards.push(Line::from(Span::styled(
+            format!("  ╰{}╯", "─".repeat(card_w.saturating_sub(2))),
+            edge,
+        )));
+    }
+
+    let (enter, esc) = match &ui.prompt.kind {
+        PromptKind::QuestionRound { questions } if ui.round_index + 1 < questions.len() => {
+            ("next", "cancel")
+        }
+        PromptKind::QuestionRound { .. } => ("submit", "cancel"),
+        PromptKind::Permission { .. } => ("ok", "deny"),
+        PromptKind::Question => ("ok", "cancel"),
+    };
+    let hint: String = if ui.editing {
+        "⏎ save · esc stop editing".to_string()
+    } else {
+        format!(
+            "1-{} pick · ↑↓ · ⏎ {enter} · e edit · esc {esc}",
+            rows.len().min(9)
+        )
+    }
+    .chars()
+    .take(inner_w.saturating_sub(1))
+    .collect();
+
+    // Too tall for cards: one line per choice, same order and numbering.
+    let fits = head.len() + cards.len() + 4 <= area.height as usize;
+    let body = if fits {
+        cards
+    } else {
+        rows.iter()
+            .enumerate()
+            .map(|(row, (label, desc))| {
+                let focused = row == ui.selected;
+                let mut spans = vec![
+                    Span::styled(if focused { " ❯ " } else { "   " }, styled(p.accent, true)),
+                    Span::styled(format!("{} ", row + 1), styled(p.muted, false)),
+                    Span::styled(
+                        label.clone(),
+                        styled(if focused { p.accent } else { p.fg }, focused),
+                    ),
+                ];
+                match typed(row) {
+                    Some(buf) if !buf.is_empty() => {
+                        spans.push(Span::styled(format!("  {buf}"), styled(p.fg, true)))
+                    }
+                    _ if !desc.is_empty() => {
+                        // One line each: clip the description, never wrap.
+                        let room = inner_w.saturating_sub(6 + label.chars().count() + 3);
+                        let clip: String = match desc.chars().count() > room {
+                            true => desc
+                                .chars()
+                                .take(room.saturating_sub(1))
+                                .chain(['…'])
+                                .collect(),
+                            false => desc.clone(),
+                        };
+                        spans.push(Span::styled(format!(" — {clip}"), styled(p.muted, false)))
+                    }
+                    _ => {}
+                }
+                Line::from(spans)
+            })
+            .collect()
+    };
+    let mut lines = head;
+    lines.extend(body);
+    lines.push(Line::default());
     lines.push(Line::from(Span::styled(
         format!(" {hint}"),
         styled(p.muted, false),
@@ -820,22 +1037,23 @@ pub fn render_prompt_dialog(f: &mut Frame, ui: &PromptUi, p: &Palette) {
         pw,
         ph,
     );
-    let dialog_title = if is_perm {
-        "⚠ permission".to_string()
-    } else if let PromptKind::QuestionRound { questions } = &ui.prompt.kind {
-        format!("question {}/{}", ui.round_index + 1, questions.len())
-    } else {
-        "question".to_string()
+    let dialog_title = match &ui.prompt.kind {
+        PromptKind::Permission { .. } => "⚠ permission".to_string(),
+        PromptKind::QuestionRound { questions } => {
+            format!("question {}/{}", ui.round_index + 1, questions.len())
+        }
+        PromptKind::Question => "question".to_string(),
     };
     f.render_widget(Clear, popup_area);
     f.render_widget(
         Paragraph::new(lines).wrap(Wrap { trim: false }).block(
             Block::default()
                 .borders(Borders::ALL)
-                .border_style(styled(border, false))
+                .border_type(BorderType::Rounded)
+                .border_style(styled(frame_color, false))
                 .title(Span::styled(
                     format!(" {dialog_title} "),
-                    styled(border, true),
+                    styled(frame_color, true),
                 )),
         ),
         popup_area,
@@ -844,10 +1062,10 @@ pub fn render_prompt_dialog(f: &mut Frame, ui: &PromptUi, p: &Palette) {
 
 #[cfg(test)]
 mod tests {
+    use super::super::theme::PALETTES;
     use super::{fmt_tok, todo_block, PromptUi};
     use crate::agent::{Prompt, PromptKind, PromptQuestion};
     use crate::tools::{TodoItem, TodoStatus};
-    use super::super::theme::PALETTES;
 
     #[test]
     fn todo_block_marks_and_strikethrough() {
@@ -1009,5 +1227,76 @@ mod tests {
         assert_eq!(reply.answers.len(), 2);
         assert_eq!(reply.answers[0].index, Some(1));
         assert_eq!(reply.answers[1].index, Some(0));
+    }
+
+    fn draw(ui: &PromptUi, w: u16, h: u16) -> String {
+        use ratatui::{backend::TestBackend, Terminal};
+        let mut term = Terminal::new(TestBackend::new(w, h)).expect("terminal");
+        let p = PALETTES[0].1;
+        term.draw(|f| super::render_prompt_dialog(f, ui, &p))
+            .expect("draw");
+        let buf = term.backend().buffer().clone();
+        (0..h)
+            .map(|y| {
+                (0..w)
+                    .map(|x| buf[(x, y)].symbol().to_string())
+                    .collect::<String>()
+                    + "\n"
+            })
+            .collect()
+    }
+
+    #[test]
+    fn number_keys_pick_options_and_open_the_free_text_row() {
+        let mut ui = PromptUi::new(permission_prompt());
+        assert!(ui.pick(0).is_none() && ui.pick(5).is_none(), "out of range");
+        assert_eq!(ui.selected, 0);
+        // Row 4 is "Other…" (deny with feedback): it opens the editor.
+        assert!(ui.pick(4).is_none());
+        assert!(ui.editing && ui.selected == 3);
+        let mut ui = PromptUi::new(permission_prompt());
+        let reply = ui.pick(3).expect("deny confirms at once");
+        assert_eq!(reply.index, Some(2));
+    }
+
+    #[test]
+    fn dialog_renders_option_cards_with_descriptions() {
+        let ui = PromptUi::new(Prompt {
+            title: "Come vuoi verificare il layout?".into(),
+            detail: None,
+            options: vec![
+                "Screenshot — render the page headless and compare".into(),
+                "Manual — you check it in the browser".into(),
+            ],
+            allow_free_text: true,
+            kind: PromptKind::Question,
+        });
+        let out = draw(&ui, 100, 40);
+        for want in [
+            "╭ question",
+            "1  Screenshot",
+            "render the page headless and compare",
+            "2  Manual",
+            "3  Other…",
+            "type here (e)",
+            "1-3 pick",
+        ] {
+            assert!(out.contains(want), "missing {want:?} in\n{out}");
+        }
+        assert_eq!(out.matches("╭──").count(), 3, "one card per row\n{out}");
+        assert!(!out.contains(" — render"), "label and description split");
+    }
+
+    #[test]
+    fn short_terminal_falls_back_to_one_line_per_choice() {
+        let mut ui = PromptUi::new(permission_prompt());
+        ui.selected = 1;
+        let out = draw(&ui, 80, 12);
+        assert!(!out.contains("╭──"), "no cards when they don't fit\n{out}");
+        assert!(
+            out.contains("❯ 2 Allow always — save rule Bash(rm -rf"),
+            "{out}"
+        );
+        assert!(out.contains("…"), "clipped, not wrapped\n{out}");
     }
 }

@@ -43,9 +43,40 @@ pub fn vision_supported() -> bool {
 
 /// The warning shown when an image is attached to an endpoint that ignores it.
 pub const NO_VISION_WARNING: &str =
-    "attached, but the active endpoint is not declared vision-capable — the image \
-     will be ignored or hallucinated; pass --vision (SIRBONE_VISION=1) on an \
-     OpenAI-compatible endpoint that reads images";
+    "attached, but the active model is not known to read images — it may ignore or \
+     hallucinate it; set SIRBONE_VISION=1 (or --vision) if this endpoint does read images";
+
+/// Whether `model` behind `base_url` reads images, when nothing was declared.
+///
+/// Only cases verified against the live endpoint are inferred; everything else
+/// is `false` and left to `SIRBONE_VISION`. The official Anthropic API reads
+/// images. On z.ai (its OpenAI and Anthropic surfaces, Coding Plan included)
+/// the GLM vision family does — the `…v` models (`glm-4.6v`, `glm-5v-turbo`)
+/// and the natively multimodal `glm-5.3-flash` — while the text GLMs accept the
+/// block and hallucinate, which is why this is decided per model.
+pub fn infer_vision(base_url: &str, model: &str) -> bool {
+    let Some(host) = url::Url::parse(base_url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+    else {
+        return false;
+    };
+    // Match the host, not a substring, so a proxy whose name merely contains a
+    // known domain doesn't inherit its capability.
+    let on = |domain: &str| host == domain || host.ends_with(&format!(".{domain}"));
+    if on("api.anthropic.com") {
+        return true;
+    }
+    if !(on("z.ai") || on("bigmodel.cn")) {
+        return false;
+    }
+    let m = model.to_ascii_lowercase();
+    let version = m
+        .strip_prefix("glm-")
+        .and_then(|rest| rest.split('-').next())
+        .unwrap_or("");
+    version.ends_with('v') || m.starts_with("glm-5.3-flash")
+}
 
 /// One stored image, owned by the session that ingested it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -181,13 +212,97 @@ pub fn save_rgba(
 
 /// Read an image from the system clipboard. Only ever called from an explicit
 /// user gesture (Ctrl-V, `/paste`) — sirbone never polls the clipboard on its own.
+///
+/// A bitmap wins; otherwise a file copied in a file manager (which lands on the
+/// clipboard as a `text/uri-list`, not as pixels) is attached if it is an image.
 pub fn from_clipboard(dir: &Path, label: impl Into<String>) -> Result<Attachment> {
     let mut clipboard = arboard::Clipboard::new().context("opening the system clipboard")?;
-    let image = clipboard
-        .get_image()
-        .context("no image in the clipboard (text paste is handled by the terminal)")?;
-    let (w, h) = (image.width as u32, image.height as u32);
-    save_rgba(dir, label, w, h, &image.bytes)
+    if let Ok(image) = clipboard.get_image() {
+        let (w, h) = (image.width as u32, image.height as u32);
+        return save_rgba(dir, label, w, h, &image.bytes);
+    }
+    // arboard (3.6) splits the CRLF-terminated uri-list on `\n` only, so each
+    // path keeps a trailing `\r` that hides its extension; trim it here.
+    let files: Vec<PathBuf> = clipboard
+        .get()
+        .file_list()
+        .unwrap_or_default()
+        .iter()
+        .map(|p| PathBuf::from(p.to_string_lossy().trim_end()))
+        .collect();
+    match files.iter().find(|p| is_image_path(p)) {
+        Some(p) => save_file(dir, label, p),
+        None if files.is_empty() => {
+            bail!("no image in the clipboard (text paste is handled by the terminal)")
+        }
+        None => bail!(
+            "the clipboard holds {} copied file(s), none of them an image (png/jpg/gif/webp)",
+            files.len()
+        ),
+    }
+}
+
+/// True for the extensions `save_file` can label with a real media type.
+pub fn is_image_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| {
+            ["png", "jpg", "jpeg", "gif", "webp"]
+                .iter()
+                .any(|x| e.eq_ignore_ascii_case(x))
+        })
+}
+
+/// Existing image files a prompt names, in order of first mention.
+///
+/// Candidates are the whitespace tokens (stripped of surrounding punctuation)
+/// plus every span between quote characters, so a quoted path with spaces —
+/// what a terminal inserts on drag & drop — is found too. Accepts absolute,
+/// `~/`, cwd-relative and `file://` forms. Only real files count, so prose that
+/// merely mentions `logo.png` attaches nothing.
+pub fn image_paths_in(text: &str, cwd: &Path) -> Vec<PathBuf> {
+    let quoted = text.split(['\'', '"', '`']).map(str::trim);
+    let bare = text.split_whitespace().map(|t| {
+        t.trim_start_matches(['(', '<', '[', '\'', '"', '`'])
+            .trim_end_matches([')', '>', ']', ',', ';', ':', '.', '!', '?', '\'', '"', '`'])
+    });
+    let resolve = |tok: &str| -> Option<PathBuf> {
+        let p = if tok.starts_with("file://") {
+            url::Url::parse(tok).ok()?.to_file_path().ok()?
+        } else if let Some(rest) = tok.strip_prefix("~/") {
+            dirs::home_dir()?.join(rest)
+        } else {
+            cwd.join(tok)
+        };
+        (is_image_path(&p) && p.is_file()).then_some(p)
+    };
+    let mut out: Vec<PathBuf> = Vec::new();
+    for p in quoted.chain(bare).filter(|t| !t.is_empty()).filter_map(resolve) {
+        if !out.contains(&p) {
+            out.push(p);
+        }
+    }
+    out
+}
+
+/// Attach every image file `text` names after the ones already in `items`.
+/// A file already attached (same bytes) is not added twice. Returns one line
+/// per path that could not be attached, for the front-end to show.
+pub fn attach_named(
+    dir: &Path,
+    text: &str,
+    cwd: &Path,
+    items: &mut Vec<Attachment>,
+) -> Vec<String> {
+    let mut skipped = Vec::new();
+    for p in image_paths_in(text, cwd) {
+        match save_file(dir, format!("image_{}", items.len() + 1), &p) {
+            Ok(a) if items.iter().any(|b| b.path == a.path) => {}
+            Ok(a) => items.push(a),
+            Err(e) => skipped.push(format!("{}: {e:#}", p.display())),
+        }
+    }
+    skipped
 }
 
 /// `[image_1] [image_2] ` — the inline marker a front-end shows in place of a
@@ -200,12 +315,14 @@ pub fn pills(items: &[Attachment]) -> String {
 }
 
 /// Build the user message content: images first, then the text. Anthropic reads
-/// an image better when the question follows it.
-pub fn user_content(items: &[Attachment], text: String) -> Vec<ContentBlock> {
+/// an image better when the question follows it. Fails if an attachment can no
+/// longer be read: a turn that silently lost its screenshot would have the model
+/// answer about an image it never received.
+pub fn user_content(items: &[Attachment], text: String) -> Result<Vec<ContentBlock>> {
     items
         .iter()
-        .filter_map(|a| a.to_block().ok())
-        .chain(std::iter::once(ContentBlock::Text { text }))
+        .map(Attachment::to_block)
+        .chain(std::iter::once(Ok(ContentBlock::Text { text })))
         .collect()
 }
 
@@ -269,9 +386,83 @@ mod tests {
     fn images_precede_the_text_in_a_turn() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let att = save_rgba(tmp.path(), "image_1", 1, 1, &[1, 2, 3, 4]).expect("save");
-        let content = user_content(std::slice::from_ref(&att), "why does this fail?".into());
+        let content = user_content(std::slice::from_ref(&att), "why does this fail?".into())
+            .expect("content");
         assert!(matches!(content[0], ContentBlock::Image { .. }));
         assert!(matches!(content[1], ContentBlock::Text { .. }));
         assert_eq!(pills(&[att]), "[image_1] ");
+    }
+
+    #[test]
+    fn a_vanished_attachment_fails_the_turn_instead_of_dropping_it() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let att = save_rgba(tmp.path(), "image_1", 1, 1, &[1, 2, 3, 4]).expect("save");
+        std::fs::remove_file(&att.path).expect("remove");
+        assert!(user_content(&[att], "q".into()).is_err());
+    }
+
+    #[test]
+    fn vision_is_inferred_only_for_verified_endpoints_and_models() {
+        let cases = [
+            ("https://api.anthropic.com", "claude-opus-4-7", true),
+            (
+                "https://api.anthropic.com.evil.io",
+                "claude-opus-4-7",
+                false,
+            ),
+            ("https://api.z.ai/api/paas/v4", "glm-5.3-flash", true),
+            ("https://api.z.ai/api/coding/paas/v4", "GLM-5.3-Flash", true),
+            ("https://api.z.ai/api/anthropic", "glm-5.3-flash", true),
+            ("https://api.z.ai/api/paas/v4", "glm-4.6v", true),
+            ("https://api.z.ai/api/paas/v4", "glm-5v-turbo", true),
+            ("https://open.bigmodel.cn/api/paas/v4", "glm-4.5v", true),
+            ("https://api.z.ai/api/paas/v4", "glm-5.2", false),
+            ("https://api.z.ai/api/paas/v4", "glm-5.1-air", false),
+            ("https://notz.ai/v1", "glm-5.3-flash", false),
+            ("http://localhost:8080/v1", "glm-5.3-flash", false),
+            ("https://api.openai.com/v1", "gpt-4o", false),
+        ];
+        for (base, model, want) in cases {
+            assert_eq!(infer_vision(base, model), want, "{base} {model}");
+        }
+    }
+
+    #[test]
+    fn prompt_paths_resolve_only_to_existing_images() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let abs = tmp.path().join("shot.png");
+        let spaced = tmp.path().join("my shot.JPG");
+        std::fs::write(&abs, [1u8]).expect("write");
+        std::fs::write(&spaced, [2u8]).expect("write");
+        std::fs::write(tmp.path().join("notes.txt"), "x").expect("write");
+        std::fs::write(tmp.path().join("rel.webp"), [3u8]).expect("write");
+        let text = format!(
+            "guarda l'immagine {}, poi '{}' e rel.webp; anche file://{} \
+             (ignora missing.png e notes.txt)",
+            abs.display(),
+            spaced.display(),
+            abs.display(),
+        );
+        let found = image_paths_in(&text, tmp.path());
+        assert_eq!(found, vec![spaced, abs, tmp.path().join("rel.webp")]);
+    }
+
+    #[test]
+    fn attach_named_skips_files_already_attached() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = tmp.path().join("store");
+        let img = tmp.path().join("a.png");
+        std::fs::write(&img, [7u8; 4]).expect("write");
+        let mut items = vec![save_file(&store, "image_1", &img).expect("save")];
+        let skipped = attach_named(&store, &format!("vedi {}", img.display()), tmp.path(), &mut items);
+        assert!(skipped.is_empty());
+        assert_eq!(items.len(), 1);
+
+        let other = tmp.path().join("b.gif");
+        std::fs::write(&other, [8u8; 4]).expect("write");
+        attach_named(&store, "b.gif", tmp.path(), &mut items);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[1].label, "image_2");
+        assert_eq!(items[1].media_type, "image/gif");
     }
 }

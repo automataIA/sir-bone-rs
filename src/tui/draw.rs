@@ -13,7 +13,7 @@ use super::{
     theme::{ctx_usage_color, styled, PALETTES},
     widgets::{
         build_kb_lines, fmt_elapsed, fmt_tok, job_gauge, render_prompt_dialog,
-        render_scroll_indicators, running_tool_block, thread_blank, thread_wrap,
+        render_scroll_indicators, running_tool_block, subagent_rows, thread_blank, thread_wrap,
         timeline_entry_lines, timeline_tree_parts, KB_PANEL_W, THREAD_GUTTER,
     },
 };
@@ -92,8 +92,8 @@ impl App {
         }
         // In-flight tools: transient "running" boxes, replaced by the final
         // box when ToolCallEnd lands.
-        for (_, name, input, t0, clock) in &self.pending_tool_inputs {
-            let blk = running_tool_block(
+        for (id, name, input, t0, clock) in &self.pending_tool_inputs {
+            let mut blk = running_tool_block(
                 name,
                 &format_tool_input(input),
                 sp,
@@ -102,6 +102,12 @@ impl App {
                 cw,
                 p,
             );
+            // A running subagent: its steps sit between IN and the spinner row.
+            if let Some(steps) = self.subagent_steps.get(id) {
+                let out = blk.pop();
+                blk.extend(subagent_rows(steps, sp, cw, p));
+                blk.extend(out);
+            }
             tail.push(if rail_open {
                 thread_blank(p)
             } else {
@@ -229,6 +235,19 @@ impl App {
             Span::styled(
                 format!(" queued: {prev}{ell} · Esc drop "),
                 styled(p.accent, false),
+            )
+        } else if self.steer_pending > 0 {
+            Span::styled(
+                format!(
+                    " steering ×{} · lands after the current step ",
+                    self.steer_pending
+                ),
+                styled(p.info, false),
+            )
+        } else if self.busy && !self.input.is_empty() {
+            Span::styled(
+                " ⏎ steer · Alt-⏎ queue · Esc interrupt + send ",
+                styled(p.muted, false),
             )
         } else if self.busy {
             Span::styled(" Esc cancel ", styled(p.muted, false))
@@ -517,6 +536,19 @@ impl App {
                 styled(p.muted, false),
             ));
         }
+        // Non-default permission mode: always visible, so full access is never
+        // on without the user seeing it.
+        let mode = crate::permissions::mode();
+        if mode != crate::permissions::PermissionMode::Workspace {
+            let color = match mode {
+                crate::permissions::PermissionMode::FullAccess => p.err,
+                _ => p.info,
+            };
+            spans.push(Span::styled(
+                format!("  ·  ⚿ {}", mode.as_str()),
+                styled(color, true),
+            ));
+        }
         spans.push(Span::styled(
             format!("  ·  theme:{palette_name}"),
             styled(p.muted, false),
@@ -640,7 +672,19 @@ impl App {
             )
         };
         // One per SETTINGS_ROWS entry, in order: (label, help shown when focused).
-        let rows: [(String, &str); 7] = [
+        let sub_label = match &self.subagent_edit {
+            Some(buf) => format!("Subagent model:  {buf}▏"),
+            None => format!(
+                "Subagent model:  {}",
+                self.subagent_model.as_deref().unwrap_or("(main model)")
+            ),
+        };
+        let sub_help = if self.subagent_edit.is_some() {
+            "Type a model id · enter save (empty = main model) · esc cancel."
+        } else {
+            "Model for `agent` subagents (cheaper/faster ok) — enter to edit; saved per project."
+        };
+        let rows: [(String, &str); 8] = [
             (
                 format!("Localize pre-pass:  {}", on(self.localize)),
                 "Run the localization pre-pass before each turn.",
@@ -658,6 +702,7 @@ impl App {
                 "Show the estimated 5-hour quota window (start→end) in the info bar.",
             ),
             (think_label, think_help),
+            (sub_label, sub_help),
             (
                 "Skills".to_string(),
                 "Choose which skills load for this project.",

@@ -118,5 +118,6 @@ pub fn ctx(client: Arc<dyn LlmClient>, tools: ToolRegistry, events: EventTx) -> 
         stream_rules: Default::default(),
         compacted_files: Vec::new(),
         last_request: None,
+        steering: Default::default(),
     }
 }

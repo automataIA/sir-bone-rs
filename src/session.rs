@@ -23,6 +23,8 @@ pub enum SessionEntry {
     RunUsage {
         input_tokens: u64,
         cached_tokens: u64,
+        #[serde(default)]
+        output_tokens: Option<u64>,
         peak_context_tokens: u32,
     },
     WorkspaceSnapshot {
@@ -48,6 +50,13 @@ pub enum SessionEntry {
         system_hash: String,
         tools_hash: String,
         tool_count: usize,
+    },
+    /// The steps a subagent took under one `agent` call (`parent` = its tool
+    /// call id). Presentation only — never part of the model's history — so a
+    /// resumed session repaints the nested steps the live run showed.
+    SubagentSteps {
+        parent: String,
+        steps: Vec<SubagentStep>,
     },
     /// Context compaction checkpoint: the full post-compaction transcript
     /// (summary + ack + kept recent). On load it replaces everything before it.
@@ -134,6 +143,141 @@ pub enum SessionEntry {
         #[serde(default)]
         tusk_withheld: u64,
     },
+}
+
+/// One child step under an `agent` call, as persisted in
+/// [`SessionEntry::SubagentSteps`]: a tool call (`input` with long strings
+/// clipped, `is_error` once it ended, `result` only for a failure), or a
+/// message line (`name` = `"error"`/`"notice"`, body in `result`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SubagentStep {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub input: serde_json::Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_error: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<String>,
+}
+
+/// Longest string kept in a persisted step (a `write` body is not a summary).
+const STEP_CLIP: usize = 200;
+
+fn clip_strings(v: &serde_json::Value) -> serde_json::Value {
+    use serde_json::Value;
+    match v {
+        Value::String(s) => Value::String(truncate_chars(s, STEP_CLIP)),
+        Value::Array(a) => Value::Array(a.iter().map(clip_strings).collect()),
+        Value::Object(o) => Value::Object(
+            o.iter()
+                .map(|(k, v)| (k.clone(), clip_strings(v)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+impl SubagentStep {
+    /// The live events this step stood for, wrapped for `parent`, so a replay
+    /// drives the exact rendering path the live run used.
+    pub fn events(&self, parent: &str) -> Vec<crate::types::AgentEvent> {
+        use crate::types::{AgentEvent, NoticeLevel};
+        let text = self.result.clone().unwrap_or_default();
+        let inner = match self.name.as_str() {
+            "error" if self.id.is_empty() => vec![AgentEvent::Error(text)],
+            "notice" if self.id.is_empty() => vec![AgentEvent::Notice {
+                text,
+                level: NoticeLevel::Info,
+            }],
+            _ => std::iter::once(AgentEvent::ToolCallStart {
+                id: self.id.clone(),
+                name: self.name.clone(),
+                input: self.input.clone(),
+            })
+            .chain(self.is_error.map(|is_error| AgentEvent::ToolCallEnd {
+                id: self.id.clone(),
+                name: self.name.clone(),
+                result: text.clone(),
+                is_error,
+            }))
+            .collect(),
+        };
+        inner
+            .into_iter()
+            .map(|event| AgentEvent::Subagent {
+                parent: parent.to_string(),
+                event: Box::new(event),
+            })
+            .collect()
+    }
+}
+
+/// Folds live `Subagent` events into steps and hands back one
+/// [`SessionEntry::SubagentSteps`] when the parent `agent` call ends (the
+/// batch delivers every child event before that `ToolCallEnd`).
+#[derive(Default)]
+pub struct SubagentLog(HashMap<String, Vec<SubagentStep>>);
+
+impl SubagentLog {
+    pub fn observe(&mut self, ev: &crate::types::AgentEvent) -> Option<SessionEntry> {
+        use crate::types::AgentEvent;
+        match ev {
+            AgentEvent::Subagent { parent, event } => {
+                let steps = self.0.entry(parent.clone()).or_default();
+                let line = |name: &str, text: &str| SubagentStep {
+                    id: String::new(),
+                    name: name.into(),
+                    input: serde_json::Value::Null,
+                    is_error: None,
+                    result: Some(truncate_chars(text, STEP_CLIP)),
+                };
+                match event.as_ref() {
+                    AgentEvent::ToolCallStart { id, name, input } => steps.push(SubagentStep {
+                        id: id.clone(),
+                        name: name.clone(),
+                        input: clip_strings(input),
+                        is_error: None,
+                        result: None,
+                    }),
+                    AgentEvent::ToolCallEnd {
+                        id,
+                        result,
+                        is_error,
+                        ..
+                    } => {
+                        if let Some(s) = steps.iter_mut().rev().find(|s| s.id == *id) {
+                            s.is_error = Some(*is_error);
+                            s.result = is_error.then(|| truncate_chars(result, STEP_CLIP));
+                        }
+                    }
+                    AgentEvent::Error(text) => steps.push(line("error", text)),
+                    AgentEvent::Notice { text, .. } => steps.push(line("notice", text)),
+                    _ => {}
+                }
+                None
+            }
+            AgentEvent::ToolCallEnd { id, .. } => {
+                let steps = self.0.remove(id)?;
+                Some(SessionEntry::SubagentSteps {
+                    parent: id.clone(),
+                    steps,
+                })
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Every persisted subagent step list, keyed by parent `agent` call id.
+pub fn subagent_steps(entries: &[SessionEntry]) -> HashMap<String, Vec<SubagentStep>> {
+    entries
+        .iter()
+        .filter_map(|e| match e {
+            SessionEntry::SubagentSteps { parent, steps } => Some((parent.clone(), steps.clone())),
+            _ => None,
+        })
+        .collect()
 }
 
 /// One persisted line: an entry plus the wall-clock time it was appended. The
@@ -429,6 +573,7 @@ pub fn collapse(entries: Vec<SessionEntry>) -> Vec<Message> {
             SessionEntry::RunStatus { .. } => {}
             SessionEntry::RunTelemetry { .. } => {}
             SessionEntry::RequestHeader { .. } => {}
+            SessionEntry::SubagentSteps { .. } => {}
         }
     }
     out
@@ -775,6 +920,7 @@ fn audit_records(path: &Path, records: &[SessionRecord]) -> AuditSummary {
                 input_tokens,
                 cached_tokens: cached,
                 peak_context_tokens: peak,
+                ..
             } => {
                 total_input_tokens += *input_tokens;
                 cached_tokens += *cached;
@@ -793,6 +939,8 @@ fn audit_records(path: &Path, records: &[SessionRecord]) -> AuditSummary {
                 prefix = Some(now);
             }
             SessionEntry::WorkspaceSnapshot { id, .. } => snapshots.push(id.clone()),
+            // Presentation only: the parent `agent` call is already counted.
+            SessionEntry::SubagentSteps { .. } => {}
             SessionEntry::RunStatus { status, reason } => {
                 final_status = Some(status.clone());
                 status_reason = reason.clone();
@@ -1024,6 +1172,34 @@ mod tests {
     use crate::types::{ContentBlock, Role};
 
     #[test]
+    fn run_usage_reads_legacy_records_and_roundtrips_output_tokens() {
+        let legacy: SessionRecord = serde_json::from_str(
+            r#"{"type":"run_usage","input_tokens":120,"cached_tokens":40,"peak_context_tokens":100}"#,
+        )
+        .unwrap();
+        let SessionEntry::RunUsage { output_tokens, .. } = legacy.entry else {
+            panic!("expected run_usage record");
+        };
+        assert_eq!(output_tokens, None);
+
+        let record = SessionRecord {
+            ts: None,
+            entry: SessionEntry::RunUsage {
+                input_tokens: 120,
+                cached_tokens: 40,
+                output_tokens: Some(17),
+                peak_context_tokens: 100,
+            },
+        };
+        let encoded = serde_json::to_string(&record).unwrap();
+        let decoded: SessionRecord = serde_json::from_str(&encoded).unwrap();
+        let SessionEntry::RunUsage { output_tokens, .. } = decoded.entry else {
+            panic!("expected run_usage record");
+        };
+        assert_eq!(output_tokens, Some(17));
+    }
+
+    #[test]
     fn legacy_run_telemetry_ignores_removed_fields_and_defaults_new_counters() {
         let record: SessionRecord = serde_json::from_str(
             r#"{"type":"run_telemetry","compaction_fired":0,"historia_writes":0,"historia_hits":0,"playbook_injected":0,"playbook_applied":0,"system_prompt_tokens":321}"#,
@@ -1158,6 +1334,7 @@ mod tests {
                 entry: SessionEntry::RunUsage {
                     input_tokens: 100,
                     cached_tokens: 25,
+                    output_tokens: None,
                     peak_context_tokens: 90,
                 },
             },
@@ -1248,6 +1425,7 @@ mod tests {
                 entry: SessionEntry::RunUsage {
                     input_tokens: 1_000,
                     cached_tokens: 750,
+                    output_tokens: None,
                     peak_context_tokens: 0,
                 },
             },
@@ -1256,6 +1434,7 @@ mod tests {
                 entry: SessionEntry::RunUsage {
                     input_tokens: 1_000,
                     cached_tokens: 250,
+                    output_tokens: None,
                     peak_context_tokens: 0,
                 },
             },
@@ -1393,6 +1572,82 @@ mod tests {
             .map(|m| crate::types::extract_text(&m.content))
             .collect();
         assert_eq!(texts, ["[summary]", "ack", "after"]);
+    }
+
+    #[test]
+    fn subagent_steps_persist_apart_from_history_and_replay_as_events() {
+        use crate::types::AgentEvent;
+        let sub = |event| AgentEvent::Subagent {
+            parent: "a1".into(),
+            event: Box::new(event),
+        };
+        let live = [
+            sub(AgentEvent::ToolCallStart {
+                id: "s1".into(),
+                name: "write".into(),
+                input: serde_json::json!({ "path": "f.rs", "content": "x".repeat(5000) }),
+            }),
+            sub(AgentEvent::ToolCallEnd {
+                id: "s1".into(),
+                name: "write".into(),
+                result: "is being edited by the parallel subagent 'b'".into(),
+                is_error: true,
+            }),
+            sub(AgentEvent::Notice {
+                text: "retrying".into(),
+                level: crate::types::NoticeLevel::Info,
+            }),
+        ];
+        let mut log = SubagentLog::default();
+        assert!(live.iter().all(|ev| log.observe(ev).is_none()));
+        // An unrelated call ending is not this batch's flush.
+        assert!(log
+            .observe(&AgentEvent::ToolCallEnd {
+                id: "other".into(),
+                name: "read".into(),
+                result: String::new(),
+                is_error: false,
+            })
+            .is_none());
+        let entry = log
+            .observe(&AgentEvent::ToolCallEnd {
+                id: "a1".into(),
+                name: "agent".into(),
+                result: "done".into(),
+                is_error: false,
+            })
+            .expect("flushed on the parent's end");
+
+        // Round-trips through JSONL, stays out of the model's history.
+        let line = serde_json::to_string(&entry).unwrap();
+        assert!(
+            line.len() < 1000,
+            "write body clipped: {} bytes",
+            line.len()
+        );
+        let back: SessionEntry = serde_json::from_str(&line).unwrap();
+        let entries = vec![SessionEntry::Message(msg("hi", Role::User)), back];
+        let steps = subagent_steps(&entries);
+        assert!(collapse(entries).len() == 1);
+
+        let events: Vec<AgentEvent> = steps["a1"].iter().flat_map(|s| s.events("a1")).collect();
+        let kinds: Vec<&str> = events
+            .iter()
+            .map(|e| match e {
+                AgentEvent::Subagent { parent, event } if parent == "a1" => match event.as_ref() {
+                    AgentEvent::ToolCallStart { name, .. } if name == "write" => "start",
+                    AgentEvent::ToolCallEnd {
+                        is_error: true,
+                        result,
+                        ..
+                    } if result.contains("'b'") => "fail",
+                    AgentEvent::Notice { text, .. } if text == "retrying" => "notice",
+                    _ => "?",
+                },
+                _ => "?",
+            })
+            .collect();
+        assert_eq!(kinds, ["start", "fail", "notice"]);
     }
 
     #[test]

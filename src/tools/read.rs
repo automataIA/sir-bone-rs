@@ -101,9 +101,21 @@ impl TypedTool for ReadTool {
     }
 
     async fn run(&self, input: ReadInput) -> Result<String> {
-        let content = tokio::fs::read_to_string(&input.path)
-            .await
-            .with_context(|| format!("cannot open {}", input.path))?;
+        if crate::attachments::is_image_path(std::path::Path::new(&input.path)) {
+            anyhow::bail!(
+                "{} is an image — `read` returns text only. If the user named this path in \
+                 their message it is already attached to it; otherwise ask them to attach it \
+                 (Ctrl-V in the composer, or paste the path in the prompt). Do not decode it \
+                 with bash.",
+                input.path
+            );
+        }
+        let content = match tokio::fs::read_to_string(&input.path).await {
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                anyhow::bail!("{} is a binary file, not UTF-8 text", input.path)
+            }
+            r => r.with_context(|| format!("cannot open {}", input.path))?,
+        };
 
         // Stamp the whole-file hash so a later edit can tell the file changed
         // underneath it, independent of which slice we return below.
@@ -154,6 +166,27 @@ impl TypedTool for ReadTool {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[tokio::test]
+    async fn read_refuses_images_and_binaries_with_a_clear_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let png = dir.path().join("shot.png");
+        let bin = dir.path().join("blob.dat");
+        std::fs::write(&png, [0x89, b'P', b'N', b'G']).unwrap();
+        std::fs::write(&bin, [0xff, 0xfe, 0x00, 0x80]).unwrap();
+        let tool = ReadTool::default();
+        for (p, want) in [(&png, "is an image"), (&bin, "binary file")] {
+            let err = tool
+                .run(ReadInput {
+                    path: p.to_str().unwrap().into(),
+                    offset: 1,
+                    limit: None,
+                })
+                .await
+                .unwrap_err();
+            assert!(format!("{err:#}").contains(want), "{err:#}");
+        }
+    }
 
     #[tokio::test]
     async fn read_whole_file() {

@@ -346,7 +346,18 @@ fn should_skip_match(bytes: &[u8], start: usize) -> bool {
         return false;
     }
     if bytes[i - 1] == b'.' {
-        return true; // `.name` — method / field / module attribute
+        // `.name` — method / field / module attribute. But when the walk-back
+        // crossed a newline, a `.` ending a `// comment.` line is prose, not a
+        // chain: the next line's `name()` is a free call.
+        let crossed = bytes[i..start].contains(&b'\n');
+        let line_start = bytes[..i]
+            .iter()
+            .rposition(|&b| b == b'\n')
+            .map_or(0, |p| p + 1);
+        let line = &bytes[line_start..i];
+        let comment =
+            line.windows(2).any(|w| w == b"//") || line.trim_ascii_start().starts_with(b"#");
+        return !(crossed && comment);
     }
     if i >= 2 && bytes[i - 1] == b':' && bytes[i - 2] == b':' {
         // `Qualifier::name`: drop if Qualifier is a type (`Vec::`, `Self::`),
@@ -360,11 +371,52 @@ fn should_skip_match(bytes: &[u8], start: usize) -> bool {
     false
 }
 
-/// True if `content` references `re`'s symbol at least once as a free reference
-/// (filtering out method/associated calls via [`should_skip_match`]).
-fn references_freely(re: &Regex, content: &str) -> bool {
-    re.find_iter(content)
-        .any(|m| !should_skip_match(content.as_bytes(), m.start()))
+/// How `content` mentions `re`'s symbol in code (comments and string literals
+/// ignored when `lang` is known): `Some(true)` at least one free reference,
+/// `Some(false)` only method/associated ones ([`should_skip_match`]), `None` no
+/// code mention at all.
+///
+/// `drop_macros` (Rust, symbol has an indexed non-macro definition): `sym!(…)`
+/// invokes a macro, a different namespace — crossterm's `execute!` is not a
+/// call to the project's `fn execute`. A file that invokes `sym!` also has its
+/// `use …sym…` lines discarded, since that import brings in the macro. Macros
+/// themselves aren't indexed, so `callers` on a macro name keeps its uses.
+fn code_reference(
+    re: &Regex,
+    content: &str,
+    lang: Option<Lang>,
+    drop_macros: bool,
+) -> Option<bool> {
+    let spans = lang
+        .map(|l| mentions::spans(l, content))
+        .unwrap_or_default();
+    let bytes = content.as_bytes();
+    let is_macro = |end: usize| bytes.get(end) == Some(&b'!') && bytes.get(end + 1) != Some(&b'=');
+    let drop_macros = drop_macros && lang == Some(Lang::Rust);
+    let code: Vec<_> = re
+        .find_iter(content)
+        .filter(|m| mentions::kind_at(&spans, m.start()) == mentions::Mention::Code)
+        .collect();
+    let imports_macro = drop_macros && code.iter().any(|m| is_macro(m.end()));
+    // Inside a `use` statement, possibly a multi-line `use a::{\n  sym,\n}`:
+    // the statement runs from the previous `;`, past attribute/comment lines.
+    let in_use_stmt = |start: usize| {
+        let stmt_start = content[..start].rfind(';').map_or(0, |i| i + 1);
+        content[stmt_start..start]
+            .lines()
+            .map(str::trim_start)
+            .find(|l| !(l.is_empty() || l.starts_with('#') || l.starts_with("//")))
+            .is_some_and(|l| {
+                l.strip_prefix("pub")
+                    .map_or(l, |r| r.trim_start_matches("(crate)").trim_start())
+                    .starts_with("use ")
+            })
+    };
+    code.into_iter()
+        .filter(|m| !(drop_macros && is_macro(m.end())))
+        .filter(|m| !(imports_macro && in_use_stmt(m.start())))
+        .map(|m| !should_skip_match(bytes, m.start()))
+        .reduce(|a, b| a || b)
 }
 
 /// Pass 1: extract structure from in-memory source of a known language. Defs
@@ -471,8 +523,51 @@ fn is_secret_file(path: &Path) -> bool {
         )
 }
 
+/// Third-party or generated code that is checked in but not the project's own:
+/// a path segment `vendor` (relative to `root`, so a checkout that itself lives
+/// under a `vendor/` dir is unaffected) or a `*.min.js` / `*.min.css` name —
+/// the defaults GitHub Linguist uses to mark files vendored/generated. The
+/// minified-line guard in [`read_source`] can't catch these on its own: a
+/// bundle like `highlight.min.js` keeps two thirds of its bytes on short lines.
+pub fn is_vendored(root: &Path, path: &Path) -> bool {
+    let rel = path.strip_prefix(root).unwrap_or(path);
+    let minified = rel
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.ends_with(".min.js") || n.ends_with(".min.css"));
+    minified
+        || rel
+            .parent()
+            .is_some_and(|d| d.iter().any(|c| c == "vendor"))
+}
+
+/// Vendored files ([`is_vendored`]) that mention `symbol` whole-word. They are
+/// left out of the reference corpus as noise, but a scan that drops them must
+/// say so — a caller asking "every use of X" gets the count, not a silent gap.
+pub fn vendored_references(root: &Path, symbol: &str) -> Vec<PathBuf> {
+    let Ok(re) = Regex::new(&format!(r"\b{}\b", regex::escape(symbol))) else {
+        return Vec::new();
+    };
+    let vendored: Vec<PathBuf> = walk_text(root)
+        .into_iter()
+        .filter(|p| is_vendored(root, p))
+        .collect();
+    let mut hits: Vec<PathBuf> = par_map(vendored, |p| {
+        std::fs::read_to_string(&p)
+            .ok()
+            .filter(|c| re.is_match(c))
+            .map(|_| p)
+    })
+    .into_iter()
+    .flatten()
+    .collect();
+    hits.sort_unstable();
+    hits
+}
+
 /// Every text file under `root`, sorted by path — the corpus for reference
-/// scans, as opposed to [`discover`]'s parsed-source corpus.
+/// scans, as opposed to [`discover`]'s parsed-source corpus. Vendored files
+/// ([`is_vendored`]) are excluded; [`vendored_references`] reports them.
 ///
 /// Reference listing needs no parser, so restricting it to the four languages
 /// [`Lang`] can parse made the tool answer "no files reference `X`" on a Go or
@@ -481,6 +576,14 @@ fn is_secret_file(path: &Path) -> bool {
 /// textual completeness that makes `grep` win rename-shaped work. Binary and
 /// minified files are still rejected, by [`read_source`] at read time.
 pub fn discover_text(root: &Path) -> Vec<PathBuf> {
+    walk_text(root)
+        .into_iter()
+        .filter(|p| !is_vendored(root, p))
+        .collect()
+}
+
+/// Every non-secret file under `root`, sorted, vendored ones included.
+fn walk_text(root: &Path) -> Vec<PathBuf> {
     let (tx, rx) = std::sync::mpsc::channel::<PathBuf>();
     walker(root).run(|| {
         let tx = tx.clone();
@@ -522,7 +625,7 @@ pub fn discover(root: &Path) -> Vec<(PathBuf, Lang)> {
                         .and_then(Lang::from_ext)
                 })
                 .flatten();
-            if let Some(lang) = lang {
+            if let Some(lang) = lang.filter(|_| !is_vendored(root, e.path())) {
                 let _ = tx.send((e.path().to_path_buf(), lang));
             }
             ignore::WalkState::Continue
@@ -746,10 +849,15 @@ fn def_table(index: &Index) -> std::collections::HashMap<String, Vec<PathBuf>> {
 }
 
 /// Where `symbol` is defined, and which *other* files reference it whole-word.
-/// `referenced_by` answers "who breaks if I change `symbol`".
+/// `referenced_by` answers "who breaks if I change `symbol`". `name_only_by`
+/// holds files whose only code mentions are `.symbol` / `Type::symbol`: the
+/// receiver isn't resolved, so they may or may not call this definition — kept
+/// visible rather than dropped, or every caller of a method vanishes silently.
+/// Comment and string mentions count for neither list.
 pub struct Callers {
     pub defined_in: Vec<PathBuf>,
     pub referenced_by: Vec<PathBuf>,
+    pub name_only_by: Vec<PathBuf>,
 }
 
 pub fn callers(index: &Index, symbol: &str) -> Callers {
@@ -761,31 +869,33 @@ pub fn callers(index: &Index, symbol: &str) -> Callers {
         .collect();
     defined_in.sort_unstable();
 
-    let referenced_by = Regex::new(&format!(r"\b{}\b", regex::escape(symbol)))
-        .ok()
-        .map(|re| {
-            let candidates: Vec<PathBuf> = index
-                .files
-                .keys()
-                .filter(|p| !defined_in.contains(p))
-                .cloned()
-                .collect();
-            let mut hits: Vec<PathBuf> = par_map(candidates, |p| {
-                read_source(&p)
-                    .is_some_and(|c| references_freely(&re, &c))
-                    .then_some(p)
-            })
-            .into_iter()
-            .flatten()
-            .collect();
-            hits.sort_unstable();
-            hits
-        })
-        .unwrap_or_default();
-
+    let Ok(re) = Regex::new(&format!(r"\b{}\b", regex::escape(symbol))) else {
+        return Callers {
+            defined_in,
+            referenced_by: Vec::new(),
+            name_only_by: Vec::new(),
+        };
+    };
+    let has_def = !defined_in.is_empty();
+    let candidates: Vec<PathBuf> = index
+        .files
+        .keys()
+        .filter(|p| !defined_in.contains(p))
+        .cloned()
+        .collect();
+    let mut hits: Vec<(PathBuf, bool)> = par_map(candidates, |p| {
+        let free = code_reference(&re, &read_source(&p)?, lang_for_path(&p), has_def)?;
+        Some((p, free))
+    })
+    .into_iter()
+    .flatten()
+    .collect();
+    hits.sort_unstable();
+    let (free, name_only): (Vec<_>, Vec<_>) = hits.into_iter().partition(|(_, f)| *f);
     Callers {
         defined_in,
-        referenced_by,
+        referenced_by: free.into_iter().map(|(p, _)| p).collect(),
+        name_only_by: name_only.into_iter().map(|(p, _)| p).collect(),
     }
 }
 
@@ -1623,6 +1733,84 @@ mod tests {
             "method/assoc calls must not count: {:?}",
             names(&c.referenced_by)
         );
+        assert_eq!(names(&c.name_only_by), ["b.rs"], "but must stay visible");
+    }
+
+    #[test]
+    fn callers_skips_foreign_rust_macro_and_its_import() {
+        // `fn execute` in the project; c.rs uses crossterm's `execute!` macro
+        // (import + invocation) — not a caller. d.rs really calls `execute()`.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("a.rs"), "pub fn execute() {}").unwrap();
+        std::fs::write(
+            root.join("c.rs"),
+            "#![allow(x)]\nuse crossterm::{\n    cursor,\n    execute,\n};\npub fn draw() { execute!(out, x); }",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("d.rs"),
+            "pub fn run() { if a != b { execute(); } }",
+        )
+        .unwrap();
+        let index = update(root, Index::default());
+
+        let c = callers(&index, "execute");
+        assert_eq!(names(&c.referenced_by), ["d.rs"]);
+        assert!(c.name_only_by.is_empty(), "{:?}", names(&c.name_only_by));
+    }
+
+    #[test]
+    fn vendored_files_leave_corpus_but_are_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("media/vendor")).unwrap();
+        std::fs::write(root.join("a.rs"), "pub fn widget() {}").unwrap();
+        std::fs::write(root.join("media/vendor/lib.js"), "function widget() {}").unwrap();
+        std::fs::write(root.join("hl.min.js"), "var widget=1;").unwrap();
+        std::fs::write(root.join("vendored_notes.md"), "widget").unwrap();
+
+        assert_eq!(
+            names(&find_references(root, "widget")),
+            ["a.rs", "vendored_notes.md"]
+        );
+        assert!(discover(root).iter().all(|(p, _)| !is_vendored(root, p)));
+        assert_eq!(
+            names(&vendored_references(root, "widget")),
+            ["hl.min.js", "lib.js"]
+        );
+        // A checkout that itself sits under a `vendor/` dir is not vendored.
+        assert!(!is_vendored(
+            &root.join("media/vendor"),
+            &root.join("media/vendor/lib.js")
+        ));
+    }
+
+    #[test]
+    fn callers_keeps_method_callers_and_ignores_comments() {
+        // Regression (2026-11-25, `start_plan`): a method defined in two files,
+        // called only as `x.method()` elsewhere, plus a comment mention. Before,
+        // every real caller was dropped and the comment was the sole "caller".
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("a.rs"), "pub fn start_plan() {}").unwrap();
+        std::fs::write(root.join("b.rs"), "pub fn start_plan() {}").unwrap();
+        std::fs::write(root.join("c.rs"), "pub fn go() { tools.start_plan(); }").unwrap();
+        std::fs::write(
+            root.join("d.rs"),
+            "// `start_plan` above\npub fn note() { let s = \"start_plan\"; }",
+        )
+        .unwrap();
+        let index = update(root, Index::default());
+
+        let c = callers(&index, "start_plan");
+        assert_eq!(names(&c.defined_in), ["a.rs", "b.rs"]);
+        assert!(c.referenced_by.is_empty(), "{:?}", names(&c.referenced_by));
+        assert_eq!(
+            names(&c.name_only_by),
+            ["c.rs"],
+            "comment/string counted or caller lost"
+        );
     }
 
     #[test]
@@ -1639,6 +1827,20 @@ mod tests {
         assert!(should_skip_match(bytes, bytes.len() - "alpha()".len()));
         // `$alpha` (JS) — sub-identifier → dropped.
         assert!(should_skip_match(b"$alpha", 1));
+    }
+
+    #[test]
+    fn comment_ending_in_dot_is_not_a_method_chain() {
+        // Regression (ts_diff 2026-11-25): the whitespace walk-back crossed the
+        // newline and read a comment's final `.` as `.alpha` → caller dropped.
+        let bytes = b"fn g() {\n    // done.\n    alpha();\n}";
+        let start = bytes.windows(5).position(|w| w == b"alpha").unwrap();
+        assert!(!should_skip_match(bytes, start), "free call dropped");
+        // A real chain on the next line is still a method call.
+        let bytes = b"obj\n    .alpha()";
+        assert!(should_skip_match(bytes, bytes.len() - "alpha()".len()));
+        // Same-line `.` stays a method call even with `//` later in the file.
+        assert!(should_skip_match(b"x.alpha() // ok.", 2));
     }
 
     #[test]

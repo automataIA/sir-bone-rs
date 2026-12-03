@@ -109,7 +109,8 @@ struct Cli {
     /// Extended thinking budget in tokens. Anthropic: chain-of-thought budget.
     /// GLM on z.ai: maps to reasoning effort — off/light, 8k=low, 16k=medium,
     /// 32k=max (z.ai has no full off; "disabled" still thinks lightly).
-    #[arg(long, env = "SIRBONE_THINKING_BUDGET")]
+    /// Also accepts the level names: off/light/none, low, medium, max/high.
+    #[arg(long, env = "SIRBONE_THINKING_BUDGET", value_parser = parse_thinking_budget)]
     thinking_budget: Option<u32>,
 
     /// Sampling temperature sent to the provider (unset = provider default,
@@ -122,10 +123,18 @@ struct Cli {
     #[arg(long = "image", value_name = "PATH")]
     images: Vec<PathBuf>,
 
-    /// Declare that the OpenAI-compatible endpoint reads images (llama-server with
-    /// --mmproj, a vision model on OpenRouter, …). No effect on the Anthropic path.
-    #[arg(long, env = "SIRBONE_VISION", value_parser = parse_activation_bool)]
-    vision: bool,
+    /// Declare whether the active model reads images, on any provider. Unset,
+    /// it is inferred (official Anthropic API, z.ai GLM vision models); `--vision`
+    /// or `=1` forces it on (llama-server with --mmproj, OpenRouter, …), `=0` off.
+    #[arg(
+        long,
+        env = "SIRBONE_VISION",
+        value_parser = parse_activation_bool,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "1"
+    )]
+    vision: Option<bool>,
 
     /// Generate shell completions to stdout and exit.
     #[arg(long, value_name = "SHELL")]
@@ -155,6 +164,10 @@ struct Cli {
     /// (token on stdin); nothing is written. Used by front-end wizards.
     #[arg(long, requires = "login_provider")]
     login_list_models: bool,
+
+    /// List models available from the currently configured provider and exit.
+    #[arg(long)]
+    list_models: bool,
 
     /// Check provider env, config, project instructions, snapshots, MCP, hooks, and tools; no model call.
     #[arg(long)]
@@ -191,6 +204,10 @@ struct Cli {
     #[arg(long)]
     json: bool,
 
+    /// With `jobs`: only jobs whose log changed within this many seconds (default 86400).
+    #[arg(long, value_name = "N")]
+    since_secs: Option<u64>,
+
     /// Enable the configured authoritative verification gate in headless/REPL runs.
     #[arg(long, env = "SIRBONE_ORACLE", value_parser = parse_activation_bool)]
     oracle: bool,
@@ -201,8 +218,36 @@ struct Cli {
     #[arg(long, env = "SIRBONE_REVIEW_ONLY", value_parser = parse_activation_bool)]
     review_only: bool,
 
+    /// How much the agent may do without asking: `read-only` (= --review-only),
+    /// `workspace` (default: edits inside the project run freely; writes outside
+    /// it and destructive commands ask), `full-access` (asks only for what the
+    /// workspace snapshot cannot roll back: ignored files, .git, out-of-tree
+    /// deletes, git push).
+    #[arg(long, env = "SIRBONE_PERMISSION_MODE", value_parser = parse_permission_mode)]
+    permission_mode: Option<sirbone::permissions::PermissionMode>,
+
     /// Prompt. Omit to enter interactive mode.
     prompt: Vec<String>,
+}
+
+fn parse_permission_mode(value: &str) -> Result<sirbone::permissions::PermissionMode, String> {
+    sirbone::permissions::PermissionMode::parse(value)
+        .ok_or_else(|| format!("expected read-only, workspace or full-access; got {value:?}"))
+}
+
+/// Token count, or the level name sirbone itself shows (`doctor`, Settings,
+/// `glm_effort_label`) — a model that read "light" there passes it back. `0`
+/// means no budget; `main` turns it into `None` right after parsing.
+fn parse_thinking_budget(value: &str) -> Result<u32, String> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "off" | "light" | "none" => Ok(0),
+        "low" => Ok(8000),
+        "medium" => Ok(16000),
+        "max" | "high" => Ok(32000),
+        v => v.parse().map_err(|_| {
+            format!("expected a token count or off, light, low, medium, max; got {value:?}")
+        }),
+    }
 }
 
 fn parse_activation_bool(value: &str) -> Result<bool, String> {
@@ -538,6 +583,23 @@ async fn expand_historia_command(input: &str, tools: &ToolRegistry) -> Result<Op
 /// `job_status` and `undo` also went uncalled there but stay: both work headless
 /// (background jobs, edit recovery), and dropping them is a capability cut.
 fn make_tools(cwd: &Path, interactive: bool) -> ToolRegistry {
+    let mut t = base_tools(cwd, interactive, false);
+    // Subagents (on by default): `agent` delegates; children get `child_tools`,
+    // which never carries it, so delegation is one level deep.
+    if sirbone::agent::subagent::enabled() && !t.is_empty() {
+        t.register(sirbone::tools::AgentTool);
+        t.apply_ablation();
+    }
+    t
+}
+
+/// The tool set of a subagent: headless (no `ask_user`/`todo`), no `agent`, and
+/// no adoption of orphaned background jobs (the parent already did that).
+fn child_tools(cwd: &Path) -> ToolRegistry {
+    base_tools(cwd, false, true)
+}
+
+fn base_tools(cwd: &Path, interactive: bool, child: bool) -> ToolRegistry {
     let undo = UndoStore::default();
     // Shared across read/edit/sed/write so an edit can detect the file changed
     // since the read it was based on (the "lost update" guard, Feature A).
@@ -559,7 +621,9 @@ fn make_tools(cwd: &Path, interactive: bool) -> ToolRegistry {
     // Adopt background jobs left behind by dead sirbone processes (their logs
     // and `.exit` sentinels persist on disk); completions then surface through
     // the normal notification path.
-    t.jobs.restore_orphans();
+    if !child {
+        t.jobs.restore_orphans();
+    }
     t.register(ReadTool {
         stamps: stamps.clone(),
     });
@@ -705,10 +769,21 @@ async fn main() -> Result<()> {
         let _ = dotenvy::from_path(&p);
     }
 
-    let cli = Cli::parse();
+    let mut cli = Cli::parse();
+    // `off`/`light`/`0` all mean "no budget" — one spelling downstream.
+    cli.thinking_budget = cli.thinking_budget.filter(|&b| b > 0);
     // Before anything builds a tool registry or a permission config: both read
     // the mode back out of `permissions`, so it has to be set first.
     sirbone::permissions::set_review_only(cli.review_only);
+    if let Some(mode) = cli.permission_mode {
+        if cli.review_only && mode != sirbone::permissions::PermissionMode::ReadOnly {
+            bail!(
+                "--review-only conflicts with --permission-mode {}",
+                mode.as_str()
+            );
+        }
+        sirbone::permissions::set_mode(mode);
+    }
     // Textual log destination: filled with the REPL's SharedWriter later (logs then
     // print above the prompt); until then it falls back to raw stderr.
     let log_sink = LogSink(Arc::new(Mutex::new(None)));
@@ -722,6 +797,8 @@ async fn main() -> Result<()> {
         let tui_mode = !cli.repl && !cli.print && cli.prompt.join(" ").is_empty();
         let log_layer = (!tui_mode).then(|| {
             tracing_subscriber::fmt::layer()
+                // Local time (system zone + DST), not the default UTC.
+                .with_timer(tracing_subscriber::fmt::time::ChronoLocal::rfc_3339())
                 .with_writer(log_sink.clone())
                 .with_filter(env_filter)
         });
@@ -820,6 +897,10 @@ async fn main() -> Result<()> {
     if cli.prompt.len() == 1 && cli.prompt[0] == "update" {
         return cmd::run_update();
     }
+    // Exact `sirbone jobs`: read-only scan of ~/.sirbone/jobs, no provider needed.
+    if cli.prompt.len() == 1 && cli.prompt[0] == "jobs" {
+        return cmd::run_jobs(cli.json, cli.since_secs);
+    }
     if cli.prompt.first().map(|s| s.as_str()) == Some("env") {
         cmd::run_env_list(cli.json);
         return Ok(());
@@ -845,78 +926,93 @@ async fn main() -> Result<()> {
     // On the Codex path an id from another provider family (a GLM/Claude model
     // arriving via a project .env or the project meta) can only be a 400 from
     // the backend, so it falls through to `auto`.
-    let codex_compatible =
-        |m: &String| !cli.codex || m.starts_with("gpt") || m.contains("codex");
+    let codex_compatible = |m: &String| !cli.codex || m.starts_with("gpt") || m.contains("codex");
     let model = cli
         .model
         .filter(codex_compatible)
         .or_else(|| meta.model.clone().filter(codex_compatible))
         .unwrap_or_else(|| {
-        if cli.codex {
-            "auto"
-        } else if anthropic_key.is_some() {
-            "claude-opus-4-7"
-        } else {
-            "gpt-4o-mini"
-        }
-        .into()
-    });
+            if cli.codex {
+                "auto"
+            } else if anthropic_key.is_some() {
+                "claude-opus-4-7"
+            } else {
+                "gpt-4o-mini"
+            }
+            .into()
+        });
     if meta.model.as_deref() != Some(model.as_str()) {
         meta.model = Some(model.clone());
         let _ = sirbone::project_store::save_meta(&cwd, &mut meta);
     }
-    // `images_ok` is inferred only for Anthropic: the official API reads images,
-    // while Anthropic-compatible proxies (e.g. z.ai/GLM) accept them but the model
-    // is blind and hallucinates. No OpenAI-compatible endpoint advertises vision,
-    // so there it is declared by the user with `--vision` instead of guessed.
+    // `images_ok`: what the user declared with `--vision`/`SIRBONE_VISION` wins;
+    // otherwise `attachments::infer_vision` decides from the endpoint and model.
+    // No endpoint advertises vision, and a blind model accepts the image block
+    // and hallucinates, so an unknown pairing stays `false` rather than guessed.
     if cli.codex && cli.temperature.is_some() {
         bail!("--temperature is not supported with --codex (Codex CLI owns sampling)");
     }
-    let (client, provider, images_ok): (Arc<dyn LlmClient>, &str, bool) = if cli.codex {
-        (Arc::new(CodexClient::new(&model)), "codex", false)
-    } else if let Some(key) = anthropic_key {
-        let base = cli
-            .anthropic_base_url
-            .unwrap_or_else(|| "https://api.anthropic.com".into());
-        // Vision works reliably only on the official Anthropic API. Match the
-        // host (not a substring) so a proxy whose name happens to contain
-        // "api.anthropic.com" doesn't falsely report vision support.
-        let images_ok = url::Url::parse(&base)
-            .ok()
-            .and_then(|u| u.host_str().map(|h| h.to_string()))
-            .is_some_and(|h| h == "api.anthropic.com" || h.ends_with(".api.anthropic.com"));
-        let c = AnthropicClient::new(&base, &key, &model).with_temperature(cli.temperature);
-        c.set_thinking_budget(cli.thinking_budget);
-        (Arc::new(c), "anthropic", images_ok)
-    } else if let Some(key) = cli.api_key {
-        let base = cli
-            .base_url
-            .unwrap_or_else(|| "https://api.openai.com/v1".into());
-        let c = OpenAiClient::new(&base, &key, &model).with_temperature(cli.temperature);
-        // GLM endpoints translate the dial into reasoning_effort; elsewhere
-        // the stored budget is inert (never sent, not reported by the client).
-        c.set_thinking_budget(cli.thinking_budget);
-        (Arc::new(c), "openai", cli.vision)
-    } else if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
-        // Interactive onboarding: run the same wizard as `sirbone login`, then
-        // re-exec so the freshly written ~/.sirbone/.env is picked up cleanly.
-        eprintln!("No API key found — let's set one up.\n");
-        cmd::run_login().await?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            let err = std::process::Command::new(std::env::current_exe()?)
-                .args(std::env::args_os().skip(1))
-                .exec();
-            bail!("re-exec after login failed: {err}");
-        }
-        #[cfg(not(unix))]
-        {
-            println!("\nCredentials saved. Re-run `sirbone`.");
-            return Ok(());
-        }
-    } else {
-        bail!(
+    // `client_for` builds a subagent's client for any model id on the same
+    // provider/endpoint/key — no thinking budget: children are the cheap path.
+    use sirbone::agent::subagent::ClientFor;
+    let temperature = cli.temperature;
+    let (client, provider, images_ok, client_for): (Arc<dyn LlmClient>, &str, bool, ClientFor) =
+        if cli.codex {
+            let client_for: ClientFor = Box::new(|m| Arc::new(CodexClient::new(m)));
+            (
+                Arc::new(CodexClient::new(&model)),
+                "codex",
+                false,
+                client_for,
+            )
+        } else if let Some(key) = anthropic_key {
+            let base = cli
+                .anthropic_base_url
+                .unwrap_or_else(|| "https://api.anthropic.com".into());
+            let images_ok = cli
+                .vision
+                .unwrap_or_else(|| sirbone::attachments::infer_vision(&base, &model));
+            let c = AnthropicClient::new(&base, &key, &model).with_temperature(temperature);
+            c.set_thinking_budget(cli.thinking_budget);
+            let client_for: ClientFor = Box::new(move |m| {
+                Arc::new(AnthropicClient::new(&base, &key, m).with_temperature(temperature))
+            });
+            (Arc::new(c), "anthropic", images_ok, client_for)
+        } else if let Some(key) = cli.api_key {
+            let base = cli
+                .base_url
+                .unwrap_or_else(|| "https://api.openai.com/v1".into());
+            let c = OpenAiClient::new(&base, &key, &model).with_temperature(temperature);
+            // GLM endpoints translate the dial into reasoning_effort; elsewhere
+            // the stored budget is inert (never sent, not reported by the client).
+            c.set_thinking_budget(cli.thinking_budget);
+            let images_ok = cli
+                .vision
+                .unwrap_or_else(|| sirbone::attachments::infer_vision(&base, &model));
+            let client_for: ClientFor = Box::new(move |m| {
+                Arc::new(OpenAiClient::new(&base, &key, m).with_temperature(temperature))
+            });
+            (Arc::new(c), "openai", images_ok, client_for)
+        } else if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+            // Interactive onboarding: run the same wizard as `sirbone login`, then
+            // re-exec so the freshly written ~/.sirbone/.env is picked up cleanly.
+            eprintln!("No API key found — let's set one up.\n");
+            cmd::run_login().await?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::CommandExt;
+                let err = std::process::Command::new(std::env::current_exe()?)
+                    .args(std::env::args_os().skip(1))
+                    .exec();
+                bail!("re-exec after login failed: {err}");
+            }
+            #[cfg(not(unix))]
+            {
+                println!("\nCredentials saved. Re-run `sirbone`.");
+                return Ok(());
+            }
+        } else {
+            bail!(
              "no provider configured.\n\n\
              Set one of these (env var or a `.env` file in the project root):\n  \
              ANTHROPIC_AUTH_TOKEN=sk-...     → Anthropic (Claude)\n  \
@@ -927,14 +1023,30 @@ async fn main() -> Result<()> {
              Run `sirbone login` to create a global ~/.sirbone/.env, then fill in a key:\n  \
              sirbone login"
         );
-    };
+        };
+    {
+        let cwd = cwd.clone();
+        sirbone::agent::subagent::install(sirbone::agent::subagent::SubagentKit {
+            client_for,
+            tools: Box::new(move || child_tools(&cwd)),
+        });
+    }
+    if cli.list_models {
+        let models = tokio::time::timeout(std::time::Duration::from_secs(20), client.list_models())
+            .await
+            .context("model listing timed out")??;
+        for model in models {
+            println!("{model}");
+        }
+        return Ok(());
+    }
     // Record the endpoint's real vision capability once: every front-end that can
     // attach an image (TUI Ctrl-V, REPL `/attach`) reads it from here instead of
     // re-deriving the provider rules.
     sirbone::attachments::set_vision_supported(images_ok);
     if !cli.images.is_empty() && !images_ok {
         eprintln!(
-            "warning: --image may be ignored or hallucinated — the active endpoint ({provider}) is not declared vision-capable; pass --vision (or SIRBONE_VISION=1) on an OpenAI-compatible endpoint that reads images"
+            "warning: --image may be ignored or hallucinated — the active model ({provider}/{model}) is not known to read images; set SIRBONE_VISION=1 (or --vision) if it does"
         );
     }
     // Project instructions follow the AGENTS.md open standard so other harnesses
@@ -1074,24 +1186,35 @@ async fn main() -> Result<()> {
         // `--image` goes through the same session store as a TUI/REPL paste, so
         // a resumed session still has the file the turn referred to.
         let attach_dir = sirbone::attachments::dir_for(&session_path);
-        let attached: Vec<_> = cli
+        // A requested image that cannot be loaded fails the run: answering the
+        // prompt without it would describe a screenshot the model never saw.
+        let mut attached = cli
             .images
             .iter()
             .enumerate()
-            .filter_map(|(i, p)| {
-                match sirbone::attachments::save_file(&attach_dir, format!("image_{}", i + 1), p) {
-                    Ok(a) => Some(a),
-                    Err(e) => {
-                        eprintln!("warning: cannot load image {}: {e}", p.display());
-                        None
-                    }
-                }
+            .map(|(i, p)| {
+                sirbone::attachments::save_file(&attach_dir, format!("image_{}", i + 1), p)
+                    .with_context(|| format!("cannot load image {}", p.display()))
             })
-            .collect();
+            .collect::<Result<Vec<_>>>()?;
+        // Image paths named in the prompt ride along too (the VS Code composer
+        // and a terminal drag & drop both deliver a path, not pixels) — only on
+        // a model that reads images, where attaching cannot invite a hallucination.
+        if images_ok {
+            for s in sirbone::attachments::attach_named(&attach_dir, &prompt, &cwd, &mut attached)
+            {
+                eprintln!("warning: image not attached: {s}");
+            }
+        } else if !sirbone::attachments::image_paths_in(&prompt, &cwd).is_empty() {
+            eprintln!(
+                "warning: image path in the prompt not attached — the active model is not \
+                 known to read images; set SIRBONE_VISION=1 (or --vision) if it does"
+            );
+        }
         let user_msg = Message {
             role: sirbone::Role::User,
             injected: false,
-            content: sirbone::attachments::user_content(&attached, prompt),
+            content: sirbone::attachments::user_content(&attached, prompt)?,
         };
         session::append(&session_path, &SessionEntry::Message(user_msg.clone())).await?;
         messages.push(user_msg);
@@ -1103,7 +1226,9 @@ async fn main() -> Result<()> {
         // Interactive control channel: only when the front-end opts in with
         // `--input-format stream-json` (e.g. the VSCode extension). Otherwise the
         // headless run stays non-interactive and auto-denies destructive commands.
-        let confirm = (stream && cli.input_format == "stream-json").then(spawn_stdio_prompt_bridge);
+        let steering = sirbone::agent::Steering::default();
+        let confirm = (stream && cli.input_format == "stream-json")
+            .then(|| spawn_stdio_prompt_bridge(steering.clone()));
         // Best-of-K (opt-in): K independent attempts from the same tree, the
         // winner picked by running the project's tests, never by the model
         // judging itself. `None` = the ordinary single attempt.
@@ -1139,6 +1264,7 @@ async fn main() -> Result<()> {
                     confirm,
                     cli.oracle,
                     CancellationToken::new(),
+                    steering,
                 )
                 .await
             }
@@ -1268,6 +1394,7 @@ async fn run_repl(
             if plan_mode {
                 tools.start_plan(&line);
             } else {
+                tools.notes.clear();
                 tools.notes.stop_plan();
             }
             let user_msg = Message::user(line);
@@ -1286,6 +1413,7 @@ async fn run_repl(
                 None,
                 oracle_requested,
                 CancellationToken::new(),
+                Default::default(),
             )
             .await?;
         }
@@ -1368,6 +1496,13 @@ async fn run_repl(
                         }
                         "rollback" => { repl_rollback_command(arg).await; true }
                         "snapshots" => { repl_snapshots_command().await; true }
+                        "permissions" => {
+                            match sirbone::permissions::mode_command(arg) {
+                                Ok(msg) => println!("{msg}"),
+                                Err(msg) => eprintln!("{msg}"),
+                            }
+                            true
+                        }
                         "fork" => {
                             match session::fork(&session_path).await {
                                 Ok(new) => {
@@ -1448,13 +1583,21 @@ async fn run_repl(
                 if plan_mode {
                     tools.start_plan(&line);
                 } else {
+                    tools.notes.clear();
                     tools.notes.stop_plan();
                 }
                 let images = std::mem::take(&mut attached);
+                let content = match sirbone::attachments::user_content(&images, line) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        eprintln!("error: {e:#} — turn not sent; re-attach the image");
+                        continue;
+                    }
+                };
                 let user_msg = Message {
                     role: sirbone::Role::User,
                     injected: false,
-                    content: sirbone::attachments::user_content(&images, line),
+                    content,
                 };
                 session::append(&session_path, &SessionEntry::Message(user_msg.clone())).await?;
                 messages.push(user_msg);
@@ -1468,7 +1611,7 @@ async fn run_repl(
                 let (ask_tx, mut ask_rx) = mpsc::channel::<Prompt>(1);
                 let (reply_tx, reply_rx) = mpsc::channel::<PromptReply>(1);
                 let bridge = ConfirmBridge { ask: ask_tx, reply: reply_rx };
-                let turn = run_turn(&model, &client, &session_path, &system_prompt, &mut messages, &tools, true, false, false, Some(bridge), oracle_on, cancel.clone());
+                let turn = run_turn(&model, &client, &session_path, &system_prompt, &mut messages, &tools, true, false, false, Some(bridge), oracle_on, cancel.clone(), Default::default());
                 tokio::pin!(turn);
                 let mut confirm_pending: Option<Prompt> = None;
                 loop {
@@ -1729,6 +1872,8 @@ async fn run_turn(
     confirm: Option<ConfirmBridge>,
     oracle: bool,
     cancel: CancellationToken,
+    // Mid-run user messages (stream-json `{type:"steer"}` on stdin); default = none.
+    steering: sirbone::agent::Steering,
 ) -> Result<UsageTotals> {
     let n_before = messages.len();
     let (tx, rx) = mpsc::channel::<AgentEvent>(64);
@@ -1780,6 +1925,7 @@ async fn run_turn(
             stream_rules: sirbone::stream_rules::install(client.as_ref()),
             compacted_files: Vec::new(),
             last_request: None,
+            steering,
         };
         let r = sirbone::run(&mut ctx).await;
         *messages = std::mem::take(&mut ctx.messages);
@@ -1931,6 +2077,7 @@ async fn run_best_of(
             None,
             oracle,
             CancellationToken::new(),
+            Default::default(),
         )
         .await
         {
@@ -2089,6 +2236,18 @@ fn prompt_to_json(p: &Prompt) -> serde_json::Value {
 /// Parse one stdin control line into a [`PromptReply`] for the pending ask `id`.
 /// Returns `None` for non-reply lines or an id mismatch, so unrelated NDJSON is
 /// skipped. A missing `id` matches any pending prompt (single-prompt front-ends).
+/// `{type:"steer",text,interrupt?}` from a stream-json front-end: a message typed
+/// while the run is in flight. `interrupt` also aborts the LLM stream in flight.
+fn parse_stdin_steer(line: &str) -> Option<(String, bool)> {
+    let v: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
+    if v.get("type").and_then(|t| t.as_str()) != Some("steer") {
+        return None;
+    }
+    let text = v.get("text").and_then(|t| t.as_str())?.trim();
+    let interrupt = v.get("interrupt").and_then(serde_json::Value::as_bool) == Some(true);
+    (!text.is_empty()).then(|| (text.to_string(), interrupt))
+}
+
 fn parse_stdin_reply(line: &str, expect_id: u64) -> Option<PromptReply> {
     let v: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
     if v.get("type").and_then(|t| t.as_str()) != Some("reply") {
@@ -2132,7 +2291,7 @@ fn parse_stdin_reply(line: &str, expect_id: u64) -> Option<PromptReply> {
 /// front-end's reply is read from stdin as `{type:"reply",id,index?,text?}`.
 /// Stdin is read on a blocking thread (the positional prompt means stdin is free
 /// as a control channel); a closed stdin denies the pending prompt.
-fn spawn_stdio_prompt_bridge() -> ConfirmBridge {
+fn spawn_stdio_prompt_bridge(steering: sirbone::agent::Steering) -> ConfirmBridge {
     let (ask_tx, mut ask_rx) = mpsc::channel::<Prompt>(1);
     let (reply_tx, reply_rx) = mpsc::channel::<PromptReply>(1);
     let (line_tx, mut line_rx) = mpsc::channel::<String>(8);
@@ -2140,6 +2299,16 @@ fn spawn_stdio_prompt_bridge() -> ConfirmBridge {
         use std::io::BufRead as _;
         for line in std::io::stdin().lock().lines() {
             let Ok(l) = line else { break };
+            // Steering lines go straight to the inbox: they must reach the run
+            // even while no prompt is pending, which is when the reply loop
+            // below is parked.
+            if let Some((text, interrupt)) = parse_stdin_steer(&l) {
+                match interrupt {
+                    true => steering.interrupt(text),
+                    false => steering.push(text),
+                }
+                continue;
+            }
             if line_tx.blocking_send(l).is_err() {
                 break;
             }
@@ -2183,8 +2352,17 @@ fn spawn_stdio_prompt_bridge() -> ConfirmBridge {
 /// emitted; the rest are dropped. Flushed per line so the consumer sees them as
 /// they happen rather than block-buffered behind the pipe.
 fn stream_emit(ev: &AgentEvent) {
+    let Some(obj) = stream_obj(ev) else { return };
+    use std::io::Write;
+    let mut out = std::io::stdout().lock();
+    let _ = writeln!(out, "{obj}");
+    let _ = out.flush();
+}
+
+/// The stream-json line for an event, or `None` for events the wire omits.
+fn stream_obj(ev: &AgentEvent) -> Option<serde_json::Value> {
     use AgentEvent::*;
-    let obj = match ev {
+    Some(match ev {
         TextChunk(s) => serde_json::json!({ "type": "text", "text": s }),
         ThinkingChunk(s) => serde_json::json!({ "type": "thinking", "text": s }),
         ToolCallStart { id, name, input } => {
@@ -2208,12 +2386,15 @@ fn stream_emit(ev: &AgentEvent) {
         }
         Error(s) => serde_json::json!({ "type": "error", "text": s }),
         Notice { text, .. } => serde_json::json!({ "type": "notice", "text": text }),
-        _ => return,
-    };
-    use std::io::Write;
-    let mut out = std::io::stdout().lock();
-    let _ = writeln!(out, "{obj}");
-    let _ = out.flush();
+        Steered { text, interrupted } => {
+            serde_json::json!({ "type": "steered", "text": text, "interrupted": interrupted })
+        }
+        Cancelled => serde_json::json!({ "type": "cancelled" }),
+        Subagent { parent, event } => {
+            serde_json::json!({ "type": "subagent", "parent": parent, "event": stream_obj(event)? })
+        }
+        _ => return None,
+    })
 }
 
 /// Render events to the terminal. Returns the transcript length recorded by the
@@ -2237,9 +2418,14 @@ async fn render_events(
     let (mut usage_calls, mut usage_input, mut usage_cached, mut usage_peak) =
         (0u64, 0u64, 0u64, 0u32);
     let mut usage_output = 0u64;
+    // `agent` children report their LLM calls out of band; this run's share is
+    // the counters' growth from here to the end.
+    let child_base = sirbone::telemetry::child_usage();
     let (mut usage_tool_calls, mut usage_tool_errors) = (0u64, 0u64);
     // Failed edit calls — the bench's mechanism metric for the edit-hint arm.
     let mut usage_edit_fails = 0u64;
+    // Child steps of `agent` calls, persisted when each call ends.
+    let mut steps_log = session::SubagentLog::default();
     // Drive a braille spinner on an interval during the dead air between the
     // model's turns and while tools run; `biased` drains real events first so the
     // spinner never delays output. The Renderer no-ops the spinner off a tty.
@@ -2255,6 +2441,9 @@ async fn render_events(
         if stream {
             stream_emit(&ev);
         }
+        if let Some(entry) = steps_log.observe(&ev) {
+            session::append(&session_path, &entry).await?;
+        }
         // Flush any buffered prose/code line before a non-text event renders,
         // so streaming output is not stranded behind tool boxes or notices.
         if !quiet && !matches!(ev, AgentEvent::TextChunk(_)) {
@@ -2267,6 +2456,7 @@ async fn render_events(
                 ev,
                 AgentEvent::TextChunk(_)
                     | AgentEvent::Notice { .. }
+                    | AgentEvent::Steered { .. }
                     | AgentEvent::Cancelled
                     | AgentEvent::TurnStart
                     | AgentEvent::TurnEnd
@@ -2314,9 +2504,27 @@ async fn render_events(
                 }
             }
             AgentEvent::Notice { text, level } => r.notice(&text, level),
+            AgentEvent::Steered { text, interrupted } => {
+                let how = if interrupted { "interrupted · " } else { "" };
+                r.notice(
+                    &format!("{how}↳ steer: {text}"),
+                    sirbone::types::NoticeLevel::Info,
+                );
+            }
             AgentEvent::Cancelled => {
                 r.spin_stop();
                 r.cancelled();
+            }
+            // A subagent's step, one indented line under its `agent` call.
+            AgentEvent::Subagent { event, .. } => {
+                if let AgentEvent::ToolCallStart { name, input, .. } = *event {
+                    if !quiet {
+                        let inner = sirbone::permissions::tool_inner(&name, &input);
+                        let line: String =
+                            format!("  ↳ {name} {inner}").chars().take(120).collect();
+                        r.notice(&line, sirbone::types::NoticeLevel::Info);
+                    }
+                }
             }
             AgentEvent::Compacted { messages } => {
                 compaction_base = Some(messages.len());
@@ -2367,12 +2575,25 @@ async fn render_events(
         }
     }
     r.flush_text();
+    let child_now = sirbone::telemetry::child_usage();
+    let child = |i: usize| child_now[i] - child_base[i];
+    usage_calls += child(0);
+    usage_input += child(1);
+    usage_cached += child(2);
+    usage_output += child(3);
+    // The localize pre-pass ran before this run on a private channel.
+    let prepass = sirbone::telemetry::take_prepass_usage();
+    usage_calls += prepass[0];
+    usage_input += prepass[1];
+    usage_cached += prepass[2];
+    usage_output += prepass[3];
     if usage_calls > 0 {
         session::append(
             &session_path,
             &SessionEntry::RunUsage {
                 input_tokens: usage_input,
                 cached_tokens: usage_cached,
+                output_tokens: Some(usage_output),
                 peak_context_tokens: usage_peak,
             },
         )
@@ -2386,7 +2607,7 @@ async fn render_events(
         // the process, which equals per-run in the bench's one-task-per-process mode.
         use sirbone::telemetry as tm;
         eprintln!(
-            "[usage] calls={usage_calls} input_tokens={usage_input} output_tokens={usage_output} cached_tokens={usage_cached} peak_context={usage_peak} tool_calls={usage_tool_calls} tool_errors={usage_tool_errors} edit_fails={usage_edit_fails} mcp_tools={mcp_tools} mcp_schema_tokens={mcp_schema_tokens} native_tools={native_tools} native_schema_tokens={native_schema_tokens} compaction_fired={} historia_writes={} historia_hits={} system_prompt_tokens={} hook_pre_runs={} hook_pre_denies={} hook_post_runs={} hook_post_failures={} hook_stop_runs={} hook_stop_retries={} hook_stop_exhausted={} oracle_runs={} oracle_failures={} oracle_retries={} oracle_rollbacks={} oracle_exhausted={} ask_user_rounds={} ask_user_questions={} verify_tool_runs={} spill_writes={} read_outlines={} patch_applies={} patch_rejects={} stream_rule_trips={} plan_contract_initialized={} plan_contract_updated={} plan_mutations_blocked={} tool_batches={} tool_calls_emitted={} completion_checks_fired={} test_file_mutations={} best_of_attempts={} best_of_selections={} permission_denies_policy={} permission_denies_user={} permission_denies_unattended={} permission_bypassed={} tool_calls_dispatched={} tusk_runs={} tusk_edits={} tusk_withheld={} masked_results={} route_bodies={} scratch_rm_allowed={}",
+            "[usage] calls={usage_calls} input_tokens={usage_input} output_tokens={usage_output} cached_tokens={usage_cached} peak_context={usage_peak} tool_calls={usage_tool_calls} tool_errors={usage_tool_errors} edit_fails={usage_edit_fails} mcp_tools={mcp_tools} mcp_schema_tokens={mcp_schema_tokens} native_tools={native_tools} native_schema_tokens={native_schema_tokens} compaction_fired={} historia_writes={} historia_hits={} system_prompt_tokens={} hook_pre_runs={} hook_pre_denies={} hook_post_runs={} hook_post_failures={} hook_stop_runs={} hook_stop_retries={} hook_stop_exhausted={} oracle_runs={} oracle_failures={} oracle_retries={} oracle_rollbacks={} oracle_exhausted={} ask_user_rounds={} ask_user_questions={} verify_tool_runs={} spill_writes={} read_outlines={} patch_applies={} patch_rejects={} stream_rule_trips={} plan_contract_initialized={} plan_contract_updated={} plan_mutations_blocked={} tool_batches={} tool_calls_emitted={} completion_checks_fired={} test_file_mutations={} best_of_attempts={} best_of_selections={} permission_denies_policy={} permission_denies_user={} permission_denies_unattended={} permission_bypassed={} tool_calls_dispatched={} tusk_runs={} tusk_edits={} tusk_withheld={} masked_results={} route_bodies={} scratch_rm_allowed={} subagent_spawns={} child_calls={} child_input_tokens={}",
             tm::get(&tm::COMPACTION_FIRED),
             tm::get(&tm::HISTORIA_WRITES),
             tm::get(&tm::HISTORIA_HITS),
@@ -2405,6 +2626,7 @@ async fn render_events(
             tm::get(&tm::PERMISSION_BYPASSED), tm::get(&tm::TOOL_CALLS_DISPATCHED),
             tm::get(&tm::TUSK_RUNS), tm::get(&tm::TUSK_EDITS), tm::get(&tm::TUSK_WITHHELD),
             tm::get(&tm::MASKED_RESULTS), tm::get(&tm::ROUTE_BODIES), tm::get(&tm::SCRATCH_RM_ALLOWED),
+            tm::get(&tm::SUBAGENT_SPAWNS), child(0), child(1),
         );
     }
     Ok((
@@ -2425,6 +2647,38 @@ async fn render_events(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn thinking_budget_accepts_counts_and_level_names() {
+        for (v, want) in [
+            ("10000", 10000),
+            ("0", 0),
+            ("light", 0),
+            ("OFF", 0),
+            ("low", 8000),
+            ("Medium", 16000),
+            ("max", 32000),
+            ("high", 32000),
+        ] {
+            assert_eq!(parse_thinking_budget(v), Ok(want), "{v}");
+        }
+        assert!(parse_thinking_budget("lots").is_err());
+    }
+
+    #[test]
+    fn stdin_steer_lines_parse_and_others_pass_through() {
+        assert_eq!(
+            parse_stdin_steer(r#"{"type":"steer","text":" fix x "}"#),
+            Some(("fix x".into(), false))
+        );
+        assert_eq!(
+            parse_stdin_steer(r#"{"type":"steer","text":"stop","interrupt":true}"#),
+            Some(("stop".into(), true))
+        );
+        assert_eq!(parse_stdin_steer(r#"{"type":"steer","text":"  "}"#), None);
+        assert_eq!(parse_stdin_steer(r#"{"type":"answer","text":"y"}"#), None);
+        assert_eq!(parse_stdin_steer("y"), None);
+    }
 
     /// A discarded attempt must not end up in the session a resume would read,
     /// so every attempt after the first writes its own file next to the base.

@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use super::AgentContext;
-use crate::permissions::{self, Decision, PreAction};
+use crate::permissions::{self, Decision, PermissionMode, PreAction};
 use crate::telemetry;
 use crate::tools::ToolRegistry;
 use crate::types::{extract_text, ContentBlock, Message};
@@ -212,6 +212,15 @@ pub(crate) async fn decide(
                 return (Decision::Ask, PreAction::AsIs);
             }
         }
+        // Workspace mode: the project and the temp dir are the agent's to
+        // change; a write anywhere else (dotfiles, a sibling repo) asks.
+        if ctx.permissions.mode == PermissionMode::Workspace {
+            if let Ok(cwd) = std::env::current_dir() {
+                if permissions::outside_workspace(&target, &cwd) {
+                    return (Decision::Ask, PreAction::AsIs);
+                }
+            }
+        }
     }
     // Deterministic pre_tool_use gate (Feature B): a user hook can allow or deny
     // by exit code, short-circuiting both the destructive-Ask and — critically —
@@ -231,7 +240,11 @@ pub(crate) async fn decide(
         }
         crate::checks::PreVerdict::Pass => {}
     }
-    if tool == "bash" && permissions::is_destructive(&inner) && !own_scratch_rm(ctx, &inner).await {
+    if tool == "bash"
+        && permissions::is_destructive(&inner)
+        && !own_scratch_rm(ctx, &inner).await
+        && !snapshot_undoes_rm(ctx, &inner).await
+    {
         return (Decision::Ask, PreAction::AsIs);
     }
     let needs_classify = tool == "bash"
@@ -254,7 +267,8 @@ async fn own_scratch_rm(ctx: &AgentContext, cmd: &str) -> bool {
     let (None, Some(snaps)) = (&ctx.confirm, &ctx.snapshots) else {
         return false;
     };
-    let (Some(targets), Ok(cwd)) = (permissions::plain_rm_targets(cmd), std::env::current_dir()) else {
+    let (Some(targets), Ok(cwd)) = (permissions::plain_rm_targets(cmd), std::env::current_dir())
+    else {
         return false;
     };
     for t in targets.iter().map(|t| cwd.join(t)) {
@@ -264,6 +278,36 @@ async fn own_scratch_rm(ctx: &AgentContext, cmd: &str) -> bool {
     }
     telemetry::add(&telemetry::SCRATCH_RM_ALLOWED, 1);
     true
+}
+
+/// Full access: an `rm`/`rmdir` whose every target a rollback restores — inside
+/// the project, no `.git`, nothing ignored (see [`Snapshots::covers`]). The run
+/// snapshot is taken here, before the command runs, and must exist: a deletion
+/// is only "reversible" once the copy it would be restored from is on disk.
+/// Globs, expansions, `sudo`, `dd`/`shred`/`mkfs` and `mv` keep the question.
+///
+/// [`Snapshots::covers`]: crate::snapshot::Snapshots::covers
+async fn snapshot_undoes_rm(ctx: &AgentContext, cmd: &str) -> bool {
+    let (PermissionMode::FullAccess, Some(snaps)) = (ctx.permissions.mode, &ctx.snapshots) else {
+        return false;
+    };
+    let (Some(targets), Ok(cwd)) = (permissions::rm_targets(cmd, true), std::env::current_dir())
+    else {
+        return false;
+    };
+    for t in &targets {
+        if !snaps.covers(&cwd.join(t)).await {
+            return false;
+        }
+    }
+    let label = super::state::last_user_prompt(&ctx.messages);
+    if let Some(id) = snaps.take_once_id(&label).await {
+        ctx.events
+            .send(crate::types::AgentEvent::WorkspaceSnapshot { id, label })
+            .await
+            .ok();
+    }
+    snaps.has_run_snapshot()
 }
 
 /// Ask the LLM to classify a command against the configured environment.

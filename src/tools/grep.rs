@@ -148,10 +148,7 @@ fn definition_body(root: &Path, symbol: &str) -> Option<String> {
     }
     let shown = end.min(start + BODY_MAX_LINES);
     let rel = path.strip_prefix(root).unwrap_or(&path).display();
-    let mut out = format!(
-        "[definition of `{symbol}` — {rel}:{}-{end}]\n",
-        start + 1
-    );
+    let mut out = format!("[definition of `{symbol}` — {rel}:{}-{end}]\n", start + 1);
     for (i, l) in lines[start..shown].iter().enumerate() {
         out.push_str(&format!("{}: {l}\n", start + i + 1));
     }
@@ -178,7 +175,11 @@ fn body_range(lines: &[&str], start: usize) -> (usize, usize) {
         if t.is_empty() || indent(l) > base {
             continue;
         }
-        end = if t.starts_with(['}', ')', ']']) { i + 1 } else { i };
+        end = if t.starts_with(['}', ')', ']']) {
+            i + 1
+        } else {
+            i
+        };
         break;
     }
     while end > start + 1 && lines[end - 1].trim().is_empty() {
@@ -386,7 +387,11 @@ fn skipped_note(
     }
     skipped.sort_unstable();
     let more = skipped.len().saturating_sub(MAX_NAMED);
-    let more = if more > 0 { format!(", +{more} more") } else { String::new() };
+    let more = if more > 0 {
+        format!(", +{more} more")
+    } else {
+        String::new()
+    };
     let names = skipped[..skipped.len().min(MAX_NAMED)].join(", ");
     format!(
         "  … {} more file(s) match but are not in this view (build dir, minified or \
@@ -751,12 +756,22 @@ mod tests {
         std::fs::write(root.join("build/gen.rs"), &body).unwrap();
         let stdout = rg_lines(&root, &["a.rs", "build/gen.rs"], "Widget");
         let out = route(&root, "Widget", &stdout, ROUTE_NOTE).expect("routed");
-        assert!(out.contains("not in this view") && out.contains("build/gen.rs"), "{out}");
+        assert!(
+            out.contains("not in this view") && out.contains("build/gen.rs"),
+            "{out}"
+        );
     }
 
     #[test]
     fn body_range_brace_python_and_eof() {
-        let js = ["  function kpis(rows) {", "    let a = 1;", "", "    return a;", "  }", "  function next() {}"];
+        let js = [
+            "  function kpis(rows) {",
+            "    let a = 1;",
+            "",
+            "    return a;",
+            "  }",
+            "  function next() {}",
+        ];
         assert_eq!(body_range(&js, 0), (0, 5));
         let py = ["def f(x):", "    y = x", "", "    return y", "", "def g():"];
         assert_eq!(body_range(&py, 0), (0, 4));
@@ -775,8 +790,14 @@ mod tests {
         std::fs::write(root.join("b.rs"), "fn dup() {}\n").unwrap();
         std::fs::write(root.join("c.rs"), "fn dup() {}\n").unwrap();
         let out = definition_body(&root, "widget_total").expect("body");
-        assert!(out.starts_with("[definition of `widget_total` — a.rs:1-4]"), "{out}");
-        assert!(out.contains("3:     y * 2") && !out.contains("other"), "{out}");
+        assert!(
+            out.starts_with("[definition of `widget_total` — a.rs:1-4]"),
+            "{out}"
+        );
+        assert!(
+            out.contains("3:     y * 2") && !out.contains("other"),
+            "{out}"
+        );
         assert_eq!(definition_body(&root, "dup"), None);
         assert_eq!(definition_body(&root, "missing"), None);
     }

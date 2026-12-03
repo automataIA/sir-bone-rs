@@ -163,10 +163,16 @@ async fn drain_events(
     app: &mut App,
     session_path: &std::path::Path,
     compaction_base: &mut Option<usize>,
-    usage: &mut (u64, u64, u32),
+    usage: &mut (u64, u64, u32, Option<u64>),
+    steps_log: &mut crate::session::SubagentLog,
 ) -> bool {
     let mut applied = false;
     while let Ok(ev) = rx.try_recv() {
+        if let Some(entry) = steps_log.observe(&ev) {
+            if let Err(e) = crate::session::append(session_path, &entry).await {
+                tracing::warn!("session subagent steps append: {e}");
+            }
+        }
         match &ev {
             AgentEvent::Compacted { messages } => {
                 *compaction_base = Some(messages.len());
@@ -189,11 +195,17 @@ async fn drain_events(
             AgentEvent::ContextUsage {
                 used_tokens,
                 cached_tokens,
+                output_tokens,
                 ..
-            } if *used_tokens > 0 => {
-                usage.0 += *used_tokens as u64;
-                usage.1 += *cached_tokens as u64;
-                usage.2 = usage.2.max(*used_tokens);
+            } => {
+                if *used_tokens > 0 {
+                    usage.0 += *used_tokens as u64;
+                    usage.1 += *cached_tokens as u64;
+                    usage.2 = usage.2.max(*used_tokens);
+                }
+                if *output_tokens > 0 {
+                    usage.3 = Some(usage.3.unwrap_or_default() + *output_tokens as u64);
+                }
             }
             _ => {}
         }
@@ -284,6 +296,7 @@ async fn run_loop(
     plan_requested: bool,
 ) -> Result<()> {
     let mut app = App::new(model.clone(), provider);
+    app.subagent_model = crate::agent::subagent::configured_model();
     app.attach_dir = crate::attachments::dir_for(session_path);
     if plan_requested {
         app.plan = true;
@@ -307,11 +320,14 @@ async fn run_loop(
     // The post-run session append starts here instead of the pre-run length,
     // since the Compaction entry already persisted everything before it.
     let mut compaction_base: Option<usize> = None;
-    let mut run_usage: (u64, u64, u32) = (0, 0, 0);
+    let mut run_usage: (u64, u64, u32, Option<u64>) = (0, 0, 0, None);
+    // Child steps of `agent` calls, persisted when each call ends.
+    let mut steps_log = crate::session::SubagentLog::default();
 
     // Repaint prior history when resuming a session at startup.
     if !messages.is_empty() {
-        app.replay_events = messages_to_replay(messages);
+        let entries = crate::session::load(session_path).await.unwrap_or_default();
+        app.replay_events = messages_to_replay(messages, &crate::session::subagent_steps(&entries));
         app.reset_durations_for_replay();
         app.replay();
     }
@@ -490,6 +506,7 @@ async fn run_loop(
             session_path,
             &mut compaction_base,
             &mut run_usage,
+            &mut steps_log,
         )
         .await;
 
@@ -513,14 +530,39 @@ async fn run_loop(
             } // live elapsed/gauge
         }
         app.jobs_running = registry.jobs.running();
-        for (id, command, exit, dur) in registry.jobs.take_finished() {
+        let wake_on = crate::config::jobs_auto_wake();
+        for job in registry.jobs.take_finished_jobs() {
+            if wake_on && !job.adopted {
+                app.pending_wakes.push(wake_message(&job));
+            }
             app.push(AgentEvent::JobDone {
-                id,
-                command,
-                exit,
-                secs: dur.as_secs(),
+                id: job.id,
+                command: job.command,
+                exit: job.exit,
+                secs: job.elapsed.as_secs(),
             });
             notify_bell();
+            dirty = true;
+        }
+        // Tell the model: once idle, a finished job becomes a user turn (jobs that
+        // end during a run wait here; a queued user message goes out first).
+        if let Some(text) = take_wake_turn(&mut app.pending_wakes, app.busy) {
+            compaction_base = None;
+            dispatch_message(
+                text,
+                &mut app,
+                messages,
+                session_path,
+                &model,
+                &client,
+                &registry,
+                &system_prompt,
+                &ev_tx,
+                &mut agent_task,
+                &mut cancel,
+                &mut confirm_ui,
+            )
+            .await;
             dirty = true;
         }
 
@@ -551,6 +593,7 @@ async fn run_loop(
                 session_path,
                 &mut compaction_base,
                 &mut run_usage,
+                &mut steps_log,
             )
             .await;
             app.reveal_drain = true;
@@ -642,6 +685,9 @@ async fn run_slash_command(
         }
         "rollback" => rollback_command(arg, app).await,
         "snapshots" => snapshots_command(app).await,
+        "permissions" => match crate::permissions::mode_command(arg) {
+            Ok(msg) | Err(msg) => app.info_line(msg),
+        },
         "plan" => {
             app.plan = !app.plan;
             let s = if app.plan {
@@ -700,7 +746,7 @@ async fn finalize_run(
     cancel: &mut Option<CancellationToken>,
     confirm_ui: &mut Option<(mpsc::Receiver<Prompt>, mpsc::Sender<PromptReply>)>,
     compaction_base: &mut Option<usize>,
-    run_usage: &mut (u64, u64, u32),
+    run_usage: &mut (u64, u64, u32, Option<u64>),
     messages: &mut Vec<Message>,
     session_path: &PathBuf,
     model: &str,
@@ -739,6 +785,7 @@ async fn finalize_run(
                 let entry = crate::session::SessionEntry::RunUsage {
                     input_tokens: run_usage.0,
                     cached_tokens: run_usage.1,
+                    output_tokens: run_usage.3,
                     peak_context_tokens: run_usage.2,
                 };
                 if let Err(e) = crate::session::append(session_path, &entry).await {
@@ -747,7 +794,7 @@ async fn finalize_run(
                 if let Err(e) = crate::session::append_run_telemetry(session_path).await {
                     tracing::warn!("session telemetry append: {e}");
                 }
-                *run_usage = (0, 0, 0);
+                *run_usage = (0, 0, 0, None);
             }
             *messages = new_msgs;
         }
@@ -780,6 +827,26 @@ async fn finalize_run(
     app.busy_since = None;
     app.auto_scroll = true;
 
+    // A steer that arrived after the last delivery point never reached the model.
+    // After a normal end it becomes the next message; after a cancel it goes back
+    // into the input box, so the user decides instead of it firing on its own.
+    app.steer_pending = 0;
+    let late = app.steering.take().join("\n\n");
+    if !late.is_empty() && was_cancelled {
+        if app.input.is_empty() {
+            app.input = late;
+        } else {
+            app.input = format!("{late}\n{}", app.input);
+        }
+        app.cursor_pos = app.input.chars().count();
+    } else if !late.is_empty() {
+        if let Some(q) = app.queued_input.take() {
+            app.queued_input = Some(format!("{late}\n\n{q}"));
+        } else {
+            app.queued_input = Some(late);
+        }
+    }
+
     if let Some(queued) = app.queued_input.take() {
         dispatch_message(
             queued,
@@ -807,6 +874,43 @@ async fn finalize_run(
 // or async — so they can be unit-tested by feeding synthetic keys and asserting
 // on `App` fields. Anything with a side effect (draw, dispatch, cancel, quit,
 // thinking-budget change) is deferred to `run_loop` via a `KeyOutcome`.
+
+/// Contract B wake text for a finished background job (identical in the VS Code
+/// extension): header, log path, last 20 log lines.
+fn format_wake(
+    id: u32,
+    exit: Option<i32>,
+    elapsed: Duration,
+    command: &str,
+    log: &std::path::Path,
+    tail: &str,
+) -> String {
+    let code = exit.map_or_else(|| "?".into(), |c| c.to_string());
+    format!(
+        "[background job #{id} finished · exit {code} · {}] {command}\nLog: {}\nLast lines:\n{tail}",
+        super::widgets::fmt_elapsed(elapsed),
+        log.display()
+    )
+}
+
+fn wake_message(job: &crate::tools::jobs::FinishedJob) -> String {
+    format_wake(
+        job.id,
+        job.exit,
+        job.elapsed,
+        &job.command,
+        &job.log_path,
+        &crate::tools::jobs::tail_of_file(&job.log_path, 20),
+    )
+}
+
+/// Pending wakes → one combined turn, only while the agent is idle.
+fn take_wake_turn(pending: &mut Vec<String>, busy: bool) -> Option<String> {
+    if busy || pending.is_empty() {
+        return None;
+    }
+    Some(std::mem::take(pending).join("\n\n"))
+}
 
 /// What a key press asks the event loop to do after the pure handler has already
 /// applied every `App`-only mutation.
@@ -884,6 +988,27 @@ fn handle_settings_key(app: &mut App, key: KeyEvent) -> KeyOutcome {
         }
         return KeyOutcome::Redraw;
     }
+    // Inline "Subagent model" editor: type, enter saves (empty = main model).
+    if let Some(buf) = &mut app.subagent_edit {
+        match key.code {
+            KeyCode::Char(c) => buf.push(c),
+            KeyCode::Backspace => {
+                buf.pop();
+            }
+            KeyCode::Esc => app.subagent_edit = None,
+            KeyCode::Enter => {
+                let model = app.subagent_edit.take().unwrap_or_default();
+                let model = Some(model.trim()).filter(|m| !m.is_empty());
+                match crate::agent::subagent::set_model(&super::app::cwd(), model) {
+                    // Env SIRBONE_SUBAGENT_MODEL still wins over the saved value.
+                    Ok(()) => app.subagent_model = crate::agent::subagent::configured_model(),
+                    Err(e) => app.push(AgentEvent::Error(format!("subagent model not saved: {e}"))),
+                }
+            }
+            _ => {}
+        }
+        return KeyOutcome::Redraw;
+    }
     match key.code {
         KeyCode::Esc => app.settings_mode = false,
         KeyCode::Up => app.settings_cursor = app.settings_cursor.saturating_sub(1),
@@ -932,6 +1057,11 @@ fn act_settings_row(app: &mut App, row: SettingsRow, fwd: bool) -> KeyOutcome {
             };
             return KeyOutcome::SetThinking(next);
         }
+        SettingsRow::SubagentModel => {
+            if fwd {
+                app.subagent_edit = Some(app.subagent_model.clone().unwrap_or_default());
+            }
+        }
         SettingsRow::Skills => {
             if fwd {
                 app.open_picker(PickerKind::Skills);
@@ -964,7 +1094,8 @@ fn handle_prompt_key(app: &mut App, key: KeyEvent) -> KeyOutcome {
             ui.editing = false;
             answered = ui.confirm();
         }
-        // Navigation / confirm.
+        // Navigation / confirm. Number keys pick a row directly.
+        (KeyCode::Char(c @ '1'..='9'), _) => answered = ui.pick(c as usize - '0' as usize),
         (KeyCode::Up, _) => ui.up(),
         (KeyCode::Down, _) => ui.down(),
         (KeyCode::Char('e'), _) => {
@@ -1084,10 +1215,25 @@ fn handle_completion_key(app: &mut App, key: KeyEvent) -> Option<KeyOutcome> {
 /// Normal (chat) input handling: Ctrl-C/Esc lifecycle, Alt shortcuts, Enter
 /// submit/queue, focus/scroll/history, and cursor-aware text editing. Side
 /// effects (submit, slash, cancel, quit) are returned as a `KeyOutcome`.
+/// Move the input draft out (into history) for a mid-run steer or queue.
+fn take_draft(app: &mut App) -> String {
+    let text = std::mem::take(&mut app.input);
+    app.cursor_pos = 0;
+    app.push_history(&text);
+    text
+}
+
 fn handle_input_key(app: &mut App, key: KeyEvent) -> KeyOutcome {
     match (key.code, key.modifiers) {
         (KeyCode::Char('c'), KeyModifiers::CONTROL) => return KeyOutcome::CtrlC,
-        // First Esc drops a queued message; otherwise cancel the agent.
+        // Esc with a draft mid-run = interrupt and correct: the LLM stream in
+        // flight is aborted and the draft lands now. With an empty input the
+        // first Esc drops a queued message; otherwise it cancels the agent.
+        (KeyCode::Esc, _) if app.busy && !app.input.trim().is_empty() => {
+            let text = take_draft(app);
+            app.steering.interrupt(text);
+            app.steer_pending += 1;
+        }
         (KeyCode::Esc, _) if app.queued_input.is_some() => app.queued_input = None,
         (KeyCode::Esc, _) => return KeyOutcome::Cancel,
         // `/quit` must work mid-turn too: quit immediately instead of queueing.
@@ -1120,11 +1266,19 @@ fn handle_input_key(app: &mut App, key: KeyEvent) -> KeyOutcome {
                 None => KeyOutcome::Submit(text),
             };
         }
-        (KeyCode::Enter, _) if !app.input.is_empty() && app.busy && app.queued_input.is_none() => {
-            let text = std::mem::take(&mut app.input);
-            app.push_history(&text);
-            app.queued_input = Some(text);
-            app.cursor_pos = 0;
+        // Mid-run: Alt-Enter queues a follow-up for after the run; plain Enter
+        // steers — delivered to the model after the current step.
+        (KeyCode::Enter, KeyModifiers::ALT)
+            if !app.input.trim().is_empty() && app.busy && app.queued_input.is_none() =>
+        {
+            app.queued_input = Some(take_draft(app));
+        }
+        (KeyCode::Enter, m)
+            if !app.input.trim().is_empty() && app.busy && !m.contains(KeyModifiers::ALT) =>
+        {
+            let text = take_draft(app);
+            app.steering.push(text);
+            app.steer_pending += 1;
         }
         (KeyCode::Tab, _) | (KeyCode::BackTab, _) => {
             app.focus = if app.focus == Focus::Input {
@@ -1367,11 +1521,12 @@ async fn resume_command(
         )));
         return;
     };
-    *messages =
-        crate::session::collapse(crate::session::load(&info.path).await.unwrap_or_default());
+    let entries = crate::session::load(&info.path).await.unwrap_or_default();
+    let steps = crate::session::subagent_steps(&entries);
+    *messages = crate::session::collapse(entries);
     *session_path = info.path.clone();
     app.reset();
-    app.replay_events = messages_to_replay(messages);
+    app.replay_events = messages_to_replay(messages, &steps);
     app.reset_durations_for_replay();
     app.replay();
 }
@@ -1596,6 +1751,7 @@ async fn compact_command(
         stream_rules: Default::default(),
         compacted_files: Vec::new(),
         last_request: None,
+        steering: Default::default(),
     };
     let line = match crate::agent::compact(&mut ctx).await {
         Ok(()) => format!(
@@ -1607,6 +1763,36 @@ async fn compact_command(
     *messages = std::mem::take(&mut ctx.messages);
     app.lines
         .push(Line::from(Span::styled(line, styled(p.accent, false))));
+}
+
+/// Attach the image files `text` names, reporting each one in the chat. Skipped
+/// on a model not known to read images: attaching would invite a hallucinated
+/// description, so the user is told instead.
+fn attach_prompt_paths(
+    app: &mut App,
+    text: &str,
+    attached: &mut Vec<crate::attachments::Attachment>,
+) {
+    let cwd = std::env::current_dir().unwrap_or_default();
+    if !crate::attachments::vision_supported() {
+        if !crate::attachments::image_paths_in(text, &cwd).is_empty() {
+            app.info_line(
+                "image path in the prompt not attached — the active model is not known to \
+                 read images; set SIRBONE_VISION=1 (or --vision) if it does",
+            );
+        }
+        return;
+    }
+    let before = attached.len();
+    let skipped = crate::attachments::attach_named(&app.attach_dir, text, &cwd, attached);
+    let lines = attached[before..]
+        .iter()
+        .map(|a| format!("📎 {} (from path)", a.describe()))
+        .chain(skipped.iter().map(|s| format!("image not attached: {s}")))
+        .collect::<Vec<_>>();
+    if !lines.is_empty() {
+        app.info_line(lines.join("\n"));
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1627,17 +1813,33 @@ async fn dispatch_message(
     // A real prompt is going out — seed/roll the estimated quota window.
     app.touch_quota_window();
     // Pasted images ride along with this turn and are cleared from the composer.
-    let attached = std::mem::take(&mut app.attachments);
+    let mut attached = std::mem::take(&mut app.attachments);
+    // An image path typed or dropped into the prompt is attached as well.
+    attach_prompt_paths(app, &text, &mut attached);
     let display_text = format!("{}{text}", crate::attachments::pills(&attached));
+    // Build the content first: if an attachment vanished, nothing is sent and the
+    // draft goes back to the composer instead of a turn without its image.
+    let content = match crate::attachments::user_content(&attached, text.clone()) {
+        Ok(c) => c,
+        Err(e) => {
+            app.input = text;
+            app.cursor_pos = app.input.chars().count();
+            app.info_line(format!("turn not sent: {e:#} — re-attach the image"));
+            return;
+        }
+    };
     if app.plan {
         registry.start_plan(&text);
     } else {
+        // Task boundary: the previous task's note is stale working memory.
+        // `start_plan` above replaces the contract wholesale when Plan mode is on.
+        registry.notes.clear();
         registry.notes.stop_plan();
     }
     let user_msg = Message {
         role: crate::types::Role::User,
         injected: false,
-        content: crate::attachments::user_content(&attached, text),
+        content,
     };
     app.replay_events
         .push(ReplayEvent::User(display_text.clone()));
@@ -1672,6 +1874,7 @@ async fn dispatch_message(
     let localize_on = app.localize;
     let oracle_on = app.oracle;
     let task_text = display_text;
+    let steering = app.steering.clone();
     let (m, c, r, sp, etx) = (
         model.to_owned(),
         Arc::clone(client),
@@ -1725,6 +1928,7 @@ async fn dispatch_message(
                 stream_rules,
                 compacted_files: Vec::new(),
                 last_request: None,
+                steering,
             };
             crate::run(&mut ctx).await?;
             Ok(std::mem::take(&mut ctx.messages))
@@ -1742,6 +1946,79 @@ mod tests {
 
     fn app() -> App {
         App::new("model".into(), "prov".into())
+    }
+
+    #[test]
+    fn wake_message_follows_contract_b() {
+        let msg = format_wake(
+            7,
+            Some(1),
+            Duration::from_secs(125),
+            "cargo test",
+            std::path::Path::new("/h/.sirbone/jobs/9-7.log"),
+            "a\nb",
+        );
+        assert_eq!(
+            msg,
+            "[background job #7 finished · exit 1 · 2m05s] cargo test\n\
+             Log: /h/.sirbone/jobs/9-7.log\nLast lines:\na\nb"
+        );
+        let unknown = format_wake(
+            1,
+            None,
+            Duration::from_secs_f32(0.4),
+            "x",
+            std::path::Path::new("/l"),
+            "",
+        );
+        assert!(unknown.starts_with("[background job #1 finished · exit ? · 0.4s] x\n"));
+    }
+
+    #[test]
+    fn wake_message_reads_last_20_log_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("1-1.log");
+        let body: String = (1..=30).map(|i| format!("line{i}\n")).collect();
+        std::fs::write(&log, body).unwrap();
+        let job = crate::tools::jobs::FinishedJob {
+            id: 1,
+            command: "make".into(),
+            exit: Some(0),
+            elapsed: Duration::from_secs(3),
+            log_path: log,
+            adopted: false,
+        };
+        let msg = wake_message(&job);
+        assert!(!msg.contains("line10\n"), "only the last 20 lines");
+        assert!(msg.contains("line11\n") && msg.ends_with("line30"));
+    }
+
+    #[test]
+    fn wake_turn_waits_for_idle_and_combines_jobs() {
+        let mut pending = vec!["one".to_string(), "two".to_string()];
+        assert_eq!(
+            take_wake_turn(&mut pending, true),
+            None,
+            "busy: keep pending"
+        );
+        assert_eq!(pending.len(), 2);
+        assert_eq!(
+            take_wake_turn(&mut pending, false).as_deref(),
+            Some("one\n\ntwo"),
+            "idle: one combined turn"
+        );
+        assert!(pending.is_empty());
+        assert_eq!(take_wake_turn(&mut pending, false), None);
+    }
+
+    #[test]
+    fn wake_does_not_touch_the_users_queued_message() {
+        let mut a = app();
+        a.queued_input = Some("mine".into());
+        a.pending_wakes.push("wake".into());
+        assert_eq!(take_wake_turn(&mut a.pending_wakes, true), None);
+        assert_eq!(a.queued_input.as_deref(), Some("mine"));
+        assert_eq!(a.pending_wakes, ["wake"]);
     }
     fn k(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
@@ -1930,19 +2207,54 @@ mod tests {
         }
     }
 
-    #[test]
-    fn enter_while_busy_queues_input() {
+    fn type_busy(text: &str) -> App {
         let mut a = app();
         a.busy = true;
-        for c in "later".chars() {
+        for c in text.chars() {
             handle_key_event(&mut a, ch(c));
         }
+        a
+    }
+
+    #[test]
+    fn enter_while_busy_steers() {
+        let mut a = type_busy("wrong file");
         assert!(matches!(
             handle_key_event(&mut a, k(KeyCode::Enter)),
             KeyOutcome::Continue
         ));
-        assert_eq!(a.queued_input.as_deref(), Some("later"));
+        assert!(a.queued_input.is_none());
+        assert_eq!(a.steer_pending, 1);
+        assert_eq!(a.steering.take(), ["wrong file"]);
         assert_eq!(a.input, "");
+    }
+
+    #[test]
+    fn alt_enter_while_busy_queues_input() {
+        let mut a = type_busy("later");
+        let alt = KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT);
+        assert!(matches!(
+            handle_key_event(&mut a, alt),
+            KeyOutcome::Continue
+        ));
+        assert_eq!(a.queued_input.as_deref(), Some("later"));
+        assert!(!a.steering.has_pending());
+        assert_eq!(a.input, "");
+    }
+
+    #[test]
+    fn esc_with_draft_while_busy_interrupts_instead_of_cancelling() {
+        let mut a = type_busy("stop that");
+        assert!(matches!(
+            handle_key_event(&mut a, k(KeyCode::Esc)),
+            KeyOutcome::Continue
+        ));
+        assert_eq!(a.steering.take(), ["stop that"]);
+        // Empty input again: Esc cancels as before.
+        assert!(matches!(
+            handle_key_event(&mut a, k(KeyCode::Esc)),
+            KeyOutcome::Cancel
+        ));
     }
 
     #[test]
@@ -2074,6 +2386,27 @@ mod tests {
         let before = a.localize;
         handle_key_event(&mut a, k(KeyCode::Right));
         assert_eq!(a.localize, !before);
+    }
+
+    #[test]
+    fn settings_subagent_model_edits_inline_and_esc_cancels() {
+        let mut a = app();
+        a.settings_mode = true;
+        a.settings_cursor = SETTINGS_ROWS
+            .iter()
+            .position(|r| *r == SettingsRow::SubagentModel)
+            .unwrap();
+        handle_key_event(&mut a, k(KeyCode::Enter));
+        assert!(a.subagent_edit.is_some(), "enter opens the editor");
+        a.subagent_edit = Some(String::new());
+        handle_key_event(&mut a, k(KeyCode::Char('x')));
+        handle_key_event(&mut a, k(KeyCode::Backspace));
+        handle_key_event(&mut a, k(KeyCode::Char('m')));
+        assert_eq!(a.subagent_edit.as_deref(), Some("m"));
+        // Esc closes the editor without saving and stays in Settings.
+        handle_key_event(&mut a, k(KeyCode::Esc));
+        assert!(a.subagent_edit.is_none());
+        assert!(a.settings_mode);
     }
 
     #[test]
@@ -2313,6 +2646,14 @@ mod snapshots {
     fn settings_screen() {
         let mut app = base();
         app.settings_mode = true;
+        assert_snapshot!(render(&mut app));
+    }
+
+    #[test]
+    fn settings_screen_subagent_model() {
+        let mut app = base();
+        app.settings_mode = true;
+        app.subagent_model = Some("glm-5.3-flash".into());
         assert_snapshot!(render(&mut app));
     }
 }

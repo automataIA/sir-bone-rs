@@ -229,8 +229,8 @@ pub fn md_to_lines(md: &str, width: usize, palette: &'static Palette) -> Vec<Lin
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use super::super::theme::PALETTES;
+    use super::*;
 
     #[test]
     fn synoptic_highlights_known_language() {

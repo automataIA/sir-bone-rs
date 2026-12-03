@@ -16,7 +16,8 @@
 //! `pre_tool_use` gate (exit-code allow/deny/ask, input rewrite, or a
 //! short-circuit that answers the call without running the tool — all of which
 //! skip the LLM command classifier), a `tusk` filter over tool *results*
-//! ([`TuskHook`]), and a `stop` hook (force another loop iteration). Legacy
+//! ([`TuskHook`]), a `stop` hook (force another loop iteration) and a
+//! fire-and-forget `notify` hook (run finished / user input needed). Legacy
 //! top-level `post_edit_check` config still loads, as `hooks.post_tool_use`.
 
 use std::collections::{HashMap, HashSet};
@@ -304,6 +305,10 @@ pub struct Hooks {
     /// `stop`: commands consulted when the agent would finish; exit `2` forces
     /// another loop iteration (its output is fed back as the continuation reason).
     pub stop: Vec<String>,
+    /// `notify`: fire-and-forget commands (e.g. a sound) run when the top-level
+    /// run ends (`SIRBONE_NOTIFY_EVENT=done`) or a prompt waits for the user
+    /// (`attention`). Never awaited, never fed back to the model.
+    pub notify: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -349,6 +354,11 @@ impl Hooks {
             .and_then(|v| v.get("stop"))
             .map(parse_command_list)
             .unwrap_or_default();
+        let notify = section
+            .as_ref()
+            .and_then(|v| v.get("notify"))
+            .map(parse_command_list)
+            .unwrap_or_default();
         let post = match section.as_ref().and_then(|v| v.get("post_tool_use")) {
             Some(v) => PostEditChecks::from_value(Some(v)),
             None => PostEditChecks::load(),
@@ -376,6 +386,28 @@ impl Hooks {
             } else {
                 stop
             },
+            notify,
+        }
+    }
+
+    /// Fire the `notify` hooks for `event` without waiting for them. Output is
+    /// discarded so a headless JSON stream on stdout stays clean.
+    pub fn notify(&self, event: &str) {
+        for cmd in &self.notify {
+            let spawned = tokio::process::Command::new("sh")
+                .arg("-c")
+                .arg(cmd)
+                .env("SIRBONE_NOTIFY_EVENT", event)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn();
+            if let Ok(mut child) = spawned {
+                // Reap in the background so the child doesn't linger as a zombie.
+                tokio::spawn(async move {
+                    let _ = child.wait().await;
+                });
+            }
         }
     }
 
@@ -1261,6 +1293,23 @@ mod tests {
         };
         assert!(done.stop().await.is_none());
         assert!(Hooks::default().stop().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn notify_hook_parses_and_passes_the_event() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let out = dir.path().join("event");
+        let cmd = format!("printf %s \"$SIRBONE_NOTIFY_EVENT\" > '{}'", out.display());
+        let hooks = Hooks::from_section(Some(&serde_json::json!({ "notify": [cmd] })));
+        assert_eq!(hooks.notify.len(), 1);
+        hooks.notify("attention");
+        for _ in 0..100 {
+            if std::fs::read_to_string(&out).is_ok_and(|s| s == "attention") {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        panic!("notify hook did not run with SIRBONE_NOTIFY_EVENT=attention");
     }
 
     fn tusks(json: &str) -> Vec<TuskHook> {

@@ -19,8 +19,8 @@ use super::{
     markdown::md_to_lines,
     theme::{styled, Palette, PALETTES},
     widgets::{
-        fmt_elapsed, out_preview_rows, thread_blank, thread_wrap, todo_block, tool_box_row,
-        tool_box_top, user_box, THREAD_GUTTER, TIMELINE_W,
+        fmt_elapsed, out_preview_rows, subagent_rows, thread_blank, thread_wrap, todo_block,
+        tool_box_row, tool_box_top, user_box, SubStep, THREAD_GUTTER, TIMELINE_W,
     },
 };
 
@@ -211,6 +211,7 @@ pub(super) enum SettingsRow {
     Oracle,
     QuotaBar,
     Thinking,
+    SubagentModel,
     Skills,
     Mcp,
 }
@@ -221,6 +222,7 @@ pub(super) const SETTINGS_ROWS: &[SettingsRow] = &[
     SettingsRow::Oracle,
     SettingsRow::QuotaBar,
     SettingsRow::Thinking,
+    SettingsRow::SubagentModel,
     SettingsRow::Skills,
     SettingsRow::Mcp,
 ];
@@ -265,7 +267,12 @@ pub(super) enum ReplayEvent {
 /// repaint prior history (used at startup with `--session` and by `/resume`).
 /// `ToolResult` carries only `tool_use_id`, so names are mapped back through the
 /// preceding `ToolUse`. `Thinking`/`Image` blocks are dropped.
-pub(super) fn messages_to_replay(messages: &[Message]) -> Vec<ReplayEvent> {
+/// `steps` (from the session's `SubagentSteps` entries) re-inserts each
+/// `agent` call's nested child steps right after the call starts.
+pub(super) fn messages_to_replay(
+    messages: &[Message],
+    steps: &std::collections::HashMap<String, Vec<crate::session::SubagentStep>>,
+) -> Vec<ReplayEvent> {
     use crate::types::{ContentBlock, Role};
     let mut out = Vec::new();
     let mut tool_names: std::collections::HashMap<String, String> =
@@ -321,6 +328,14 @@ pub(super) fn messages_to_replay(messages: &[Message]) -> Vec<ReplayEvent> {
                                 name: name.clone(),
                                 input: input.clone(),
                             }));
+                            out.extend(
+                                steps
+                                    .get(id)
+                                    .into_iter()
+                                    .flatten()
+                                    .flat_map(|step| step.events(id))
+                                    .map(ReplayEvent::Agent),
+                            );
                         }
                         _ => {}
                     }
@@ -364,6 +379,15 @@ pub(super) struct App {
     pub(super) input: String,
     pub(super) cursor_pos: usize,
     pub(super) queued_input: Option<String>,
+    /// Background-job wake messages (see `run::wake_message`) waiting for the
+    /// agent to go idle; separate from `queued_input` so a user's queued
+    /// follow-up is never clobbered. Drained as one combined turn.
+    pub(super) pending_wakes: Vec<String>,
+    /// Mid-run messages handed to the agent's steering inbox but not yet
+    /// delivered (cleared by `AgentEvent::Steered`).
+    pub(super) steer_pending: usize,
+    /// Inbox shared with every run this app starts (see `crate::agent::Steering`).
+    pub(super) steering: crate::agent::Steering,
     // Images pasted with Ctrl-V, waiting for the next submitted turn. Stored on
     // disk under `attach_dir`; this vec only holds the handles.
     pub(super) attachments: Vec<crate::attachments::Attachment>,
@@ -380,6 +404,11 @@ pub(super) struct App {
     pub(super) about_mode: bool,
     pub(super) settings_mode: bool,
     pub(super) settings_cursor: usize, // focused row in the Settings screen (arrow-key nav)
+    /// Inline edit buffer for the Settings "Subagent model" row (open while `Some`).
+    pub(super) subagent_edit: Option<String>,
+    /// Resolved subagent model shown in Settings (`None` = main model). Loaded
+    /// at startup and on save, so rendering never reads env/config.
+    pub(super) subagent_model: Option<String>,
     pub(super) picker: Option<Picker>, // Settings `k`/`m`: per-project skill/MCP allowlist
     pub(super) model: String,
     pub(super) provider: String,
@@ -393,6 +422,9 @@ pub(super) struct App {
     // (tool_use_id, name, input, monotonic start, wall-clock start "HH:MM").
     // Paired Start→End by id so parallel same-name calls don't cross-couple.
     pub(super) pending_tool_inputs: Vec<(String, String, serde_json::Value, Instant, String)>,
+    // Steps of running subagents, keyed by the parent `agent` call id; drawn
+    // nested in its box and folded into the final box on ToolCallEnd.
+    pub(super) subagent_steps: std::collections::HashMap<String, Vec<SubStep>>,
     // Wall time of each completed tool call, in ToolCallEnd order. Survives
     // replay() (palette/boar re-wrap); None for session-resumed history.
     pub(super) tool_durations: Vec<Option<Duration>>,
@@ -468,6 +500,10 @@ const BUILTIN_SLASH: &[(&str, &str)] = &[
     ),
     ("snapshots", "List workspace snapshots with changed files"),
     (
+        "permissions",
+        "Show or switch permission mode (/permissions workspace|full-access)",
+    ),
+    (
         "model",
         "Switch model (/model lists, /model <n|name> selects)",
     ),
@@ -540,6 +576,9 @@ impl App {
             input: String::new(),
             cursor_pos: 0,
             queued_input: None,
+            pending_wakes: Vec::new(),
+            steer_pending: 0,
+            steering: Default::default(),
             attachments: Vec::new(),
             attach_dir: std::path::PathBuf::new(),
             scroll: 0,
@@ -554,6 +593,8 @@ impl App {
             about_mode: false,
             settings_mode: false,
             settings_cursor: 0,
+            subagent_edit: None,
+            subagent_model: None,
             picker: None,
             model,
             provider,
@@ -563,6 +604,7 @@ impl App {
             spend_tokens: 0,
             spend_cap: crate::config::spend_cap(),
             pending_tool_inputs: Vec::new(),
+            subagent_steps: std::collections::HashMap::new(),
             tool_durations: Vec::new(),
             tool_start_clocks: Vec::new(),
             replaying: false,
@@ -714,6 +756,7 @@ impl App {
         self.tool_boxes.clear();
         self.timeline.clear();
         self.pending_tool_inputs.clear();
+        self.subagent_steps.clear();
         self.tool_durations.clear();
         self.tool_start_clocks.clear();
         self.replay_tool_idx = 0;
@@ -1084,6 +1127,7 @@ impl App {
                 | AgentEvent::TurnEnd
                 | AgentEvent::Error(_)
                 | AgentEvent::Notice { .. }
+                | AgentEvent::Steered { .. }
                 | AgentEvent::Cancelled
         )
     }
@@ -1238,6 +1282,9 @@ impl App {
                             p,
                         ));
                     } else {
+                        if let Some(steps) = self.subagent_steps.remove(&id) {
+                            blk.extend(subagent_rows(&steps, "", cw, p));
+                        }
                         blk.extend(out_preview_rows(&name, &result, is_error, cw, p));
                     }
                 }
@@ -1256,9 +1303,39 @@ impl App {
                     full_output: result.clone(),
                 });
             }
+            AgentEvent::Subagent { parent, event } => {
+                let steps = self.subagent_steps.entry(parent).or_default();
+                match *event {
+                    AgentEvent::ToolCallStart { id, name, input } => steps.push(SubStep {
+                        arg: crate::permissions::tool_inner(&name, &input),
+                        id,
+                        name,
+                        done: None,
+                    }),
+                    AgentEvent::ToolCallEnd { id, is_error, .. } => {
+                        if let Some(s) = steps.iter_mut().rev().find(|s| s.id == id) {
+                            s.done = Some(is_error);
+                        }
+                    }
+                    AgentEvent::Error(text) => steps.push(SubStep {
+                        id: String::new(),
+                        name: "error".into(),
+                        arg: text,
+                        done: Some(true),
+                    }),
+                    AgentEvent::Notice { text, .. } => steps.push(SubStep {
+                        id: String::new(),
+                        name: "•".into(),
+                        arg: text,
+                        done: Some(false),
+                    }),
+                    _ => {}
+                }
+            }
             AgentEvent::Error(e) => {
                 self.flush_pending();
                 self.pending_tool_inputs.clear(); // no End will come — drop "running" boxes
+                self.subagent_steps.clear();
                 self.status = AgentStatus::Idle;
                 self.push_block(vec![Line::from(Span::styled(
                     format!("✗ {e}"),
@@ -1278,9 +1355,25 @@ impl App {
                     styled(color, false),
                 ))]);
             }
+            AgentEvent::Steered { text, interrupted } => {
+                // The user's mid-run message reached the model: show it where it
+                // landed in the run, as a user turn, and drop it from the input
+                // title's "steering" preview.
+                self.flush_pending();
+                self.steer_pending = 0; // one delivery drains the whole inbox
+                let note = if interrupted {
+                    "⏹ interrupted · ↳ steer"
+                } else {
+                    "↳ steer"
+                };
+                self.push_block(vec![Line::from(Span::styled(note, styled(p.info, false)))]);
+                let w = self.chat_w();
+                self.lines.extend(user_box(&text, w, p));
+            }
             AgentEvent::Cancelled => {
                 self.flush_pending();
                 self.pending_tool_inputs.clear();
+                self.subagent_steps.clear();
                 self.status = AgentStatus::Idle;
                 self.push_block(vec![Line::from(Span::styled(
                     "↩ cancelled",
@@ -1495,7 +1588,7 @@ mod tests {
             },
         ];
 
-        let events = messages_to_replay(&messages);
+        let events = messages_to_replay(&messages, &Default::default());
 
         // First a user bubble, last assistant text — and no stray user bubble for the tool result.
         let user_count = events
@@ -1566,7 +1659,7 @@ mod tests {
             },
         ];
 
-        let kinds: Vec<&str> = messages_to_replay(&messages)
+        let kinds: Vec<&str> = messages_to_replay(&messages, &Default::default())
             .iter()
             .map(|e| match e {
                 ReplayEvent::User(_) => "User",
@@ -1584,7 +1677,7 @@ mod tests {
         );
 
         // Both results keep their name and pair to the right output.
-        let ends: Vec<(String, String)> = messages_to_replay(&messages)
+        let ends: Vec<(String, String)> = messages_to_replay(&messages, &Default::default())
             .iter()
             .filter_map(|e| match e {
                 ReplayEvent::Agent(AgentEvent::ToolCallEnd { name, result, .. }) => {
@@ -1600,7 +1693,7 @@ mod tests {
 
         // Each event carries the tool_use_id, so two same-name calls pair by id
         // (not by the colliding name) regardless of arrival order.
-        let ids: Vec<String> = messages_to_replay(&messages)
+        let ids: Vec<String> = messages_to_replay(&messages, &Default::default())
             .iter()
             .filter_map(|e| match e {
                 ReplayEvent::Agent(AgentEvent::ToolCallStart { id, .. })
@@ -1638,7 +1731,7 @@ mod tests {
             },
         ];
 
-        let end = messages_to_replay(&messages)
+        let end = messages_to_replay(&messages, &Default::default())
             .into_iter()
             .find_map(|e| match e {
                 ReplayEvent::Agent(AgentEvent::ToolCallEnd { name, result, .. }) => {
@@ -1647,6 +1740,61 @@ mod tests {
                 _ => None,
             });
         assert_eq!(end, Some(("read".into(), "fn main() {}".into())));
+    }
+
+    /// A resumed session repaints an `agent` card with the child steps the
+    /// live run showed (persisted as `SubagentSteps`, not in the transcript).
+    #[test]
+    fn replay_restores_subagent_steps_under_the_agent_card() {
+        let messages = vec![
+            Message {
+                role: Role::Assistant,
+                injected: false,
+                content: vec![ContentBlock::ToolUse {
+                    id: "a1".into(),
+                    name: "agent".into(),
+                    input: serde_json::json!({"description": "fix parser", "prompt": "go"}),
+                }],
+            },
+            Message {
+                role: Role::Tool,
+                injected: false,
+                content: vec![ContentBlock::ToolResult {
+                    tool_use_id: "a1".into(),
+                    content: "Done.".into(),
+                    is_error: false,
+                }],
+            },
+        ];
+        let steps = std::collections::HashMap::from([(
+            "a1".to_string(),
+            vec![crate::session::SubagentStep {
+                id: "s1".into(),
+                name: "edit".into(),
+                input: serde_json::json!({"path": "src/parser_unique.rs"}),
+                is_error: Some(false),
+                result: None,
+            }],
+        )]);
+        let text = |app: &App| {
+            app.lines
+                .iter()
+                .flat_map(|l| l.spans.iter().map(|s| s.content.to_string()))
+                .collect::<String>()
+        };
+        let mut app = App::new("m".into(), "p".into());
+        app.replay_events = messages_to_replay(&messages, &steps);
+        app.replay();
+        assert!(
+            text(&app).contains("src/parser_unique.rs"),
+            "{}",
+            text(&app)
+        );
+
+        let mut bare = App::new("m".into(), "p".into());
+        bare.replay_events = messages_to_replay(&messages, &Default::default());
+        bare.replay();
+        assert!(!text(&bare).contains("src/parser_unique.rs"));
     }
 
     fn tool_start(id: &str, name: &str) -> AgentEvent {

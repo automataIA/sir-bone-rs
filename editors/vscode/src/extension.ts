@@ -34,8 +34,12 @@ export function activate(context: vscode.ExtensionContext) {
     ),
     // Credential onboarding.
     vscode.commands.registerCommand("sirbone.signIn", () => signIn().then(() => provider.refreshMeta())),
-    vscode.commands.registerCommand("sirbone.setThinkingLevel", () => setThinkingLevel().then(() => provider.refreshMeta()))
+    vscode.commands.registerCommand("sirbone.setThinkingLevel", () => setThinkingLevel().then(() => provider.refreshMeta())),
+    vscode.commands.registerCommand("sirbone.setModel", () => setModel().then(() => provider.refreshMeta())),
+    vscode.commands.registerCommand("sirbone.setPermissionMode", () => setPermissionMode().then(() => provider.refreshMeta())),
+    provider.jobs
   );
+  provider.jobs.start();
   // Settings (model included) apply to the very next turn with no restart —
   // sessions re-read the config per spawn. This listener keeps the status bar
   // honest the moment a setting changes.
@@ -246,6 +250,52 @@ async function setThinkingLevel() {
   vscode.window.showInformationMessage(`Sir Bone: thinking set to ${picked.label} (next turn).`);
 }
 
+// Same axis as `--permission-mode`: what the agent may do without asking.
+const PERMISSION_MODES: { label: string; description: string }[] = [
+  { label: "workspace", description: "edits in the workspace run; outside writes and deletes ask" },
+  { label: "full-access", description: "no questions for what the snapshot can undo; push / ignored-file deletes still ask" },
+  { label: "read-only", description: "inspect and report only, no writes" },
+];
+
+async function setPermissionMode() {
+  const cfg = vscode.workspace.getConfiguration("sirbone");
+  const current = cfg.get<string>("permissionMode", "workspace");
+  const picked = await vscode.window.showQuickPick(
+    PERMISSION_MODES.map((m) => ({ ...m, picked: m.label === current })),
+    { placeHolder: `Permission mode (current: ${current})`, ignoreFocusOut: true }
+  );
+  if (!picked) return;
+  const target = vscode.workspace.workspaceFolders
+    ? vscode.ConfigurationTarget.Workspace
+    : vscode.ConfigurationTarget.Global;
+  await cfg.update("permissionMode", picked.label, target);
+  vscode.window.showInformationMessage(`Sir Bone: permission mode ${picked.label} (next turn).`);
+}
+
+async function setModel() {
+  const cwd = vscode.workspace.workspaceFolders?.[0].uri.fsPath ?? process.cwd();
+  const cfg = vscode.workspace.getConfiguration("sirbone");
+  const env = buildEnv(cfg, cfg.get<number>("contextWindow", 200000));
+  const extra = cfg.get<string[]>("extraArgs", []);
+  try {
+    const models = await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: "Sir Bone: loading models" }, () =>
+      new Promise<string[]>((resolve, reject) => {
+        const child = cp.spawn(resolveBinary(cwd), ["--list-models", ...extra], { cwd, env, stdio: ["ignore", "pipe", "pipe"] });
+        let out = "", err = "";
+        child.stdout.on("data", (d) => { out += d.toString(); });
+        child.stderr.on("data", (d) => { err += d.toString(); });
+        child.on("error", reject);
+        child.on("close", (code) => code === 0 ? resolve(out.split(/\r?\n/).map((s) => s.trim()).filter(Boolean)) : reject(new Error(err.trim() || `exit ${code}`)));
+      }));
+    if (!models.length) throw new Error("The provider returned no models.");
+    const picked = await vscode.window.showQuickPick(models, { placeHolder: "Select a model for the active provider", ignoreFocusOut: true });
+    if (!picked) return;
+    await cfg.update("model", picked, vscode.workspace.workspaceFolders ? vscode.ConfigurationTarget.Workspace : vscode.ConfigurationTarget.Global);
+  } catch (e) {
+    vscode.window.showErrorMessage(`Sir Bone: could not list models: ${(e as Error).message}`);
+  }
+}
+
 // Provider + model from `sirbone doctor` (no API call, ~1s). `env` must be the
 // same effective environment the chat sessions get (buildEnv): the VS Code
 // process itself may carry a stale exported SIRBONE_MODEL that dotenvy would
@@ -268,31 +318,64 @@ function sessionsDir(cwd: string): string {
   return path.join(os.homedir(), ".sirbone", "projects", projectSlug(cwd), "sessions");
 }
 
-function sessionTitle(p: string): string {
+interface SessionInfo {
+  title: string; ts: number; hasMessageTime: boolean; turns: number;
+  durationMs: number | null; inputTokens: number | null; outputTokens: number | null;
+}
+
+function sessionInfo(p: string, fallbackTs: number): SessionInfo {
+  let title = "Untitled", ts = fallbackTs, hasMessageTime = false;
+  let hasTitle = false;
+  let turns = 0, firstTs: number | null = null, lastTs: number | null = null;
+  let inputTokens = 0, outputTokens = 0, usageRecords = 0, completeOutput = true;
   try {
     for (const l of fs.readFileSync(p, "utf8").split("\n")) {
       if (!l) continue;
       let r: any;
       try { r = JSON.parse(l); } catch { continue; }
+      if (r.type === "run_usage" && typeof r.input_tokens === "number") {
+        usageRecords++; inputTokens += r.input_tokens;
+        if (typeof r.output_tokens === "number") outputTokens += r.output_tokens;
+        else completeOutput = false;
+      }
+      if (r.type === "message" && (r.role === "user" || r.role === "assistant") && typeof r.ts === "string") {
+        const messageTs = Date.parse(r.ts);
+        if (Number.isFinite(messageTs)) {
+          ts = messageTs; hasMessageTime = true;
+          if (firstTs === null) firstTs = messageTs;
+          lastTs = messageTs;
+        }
+      }
       if (r.type === "message" && r.role === "user" && Array.isArray(r.content)) {
-        const t = r.content.find((b: any) => b.type === "text");
-        if (t?.text) return String(t.text).replace(/\s+/g, " ").trim().slice(0, 60);
+        let humanText = "";
+        for (const b of r.content) {
+          if (b.type !== "text") continue;
+          const event = userTextEvents(String(b.text ?? "")).find((e) => e.type === "user" && e.text.trim());
+          if (event?.type === "user") { humanText = event.text; break; }
+        }
+        if (!r.injected && (humanText || r.content.some((b: any) => b.type === "image"))) turns++;
+        if (!hasTitle && humanText) {
+          title = humanText.replace(/\s+/g, " ").trim().slice(0, 60);
+          hasTitle = true;
+        }
       }
     }
   } catch { /* ignore */ }
-  return "Untitled";
+  return { title, ts, hasMessageTime, turns,
+    durationMs: firstTs !== null && lastTs !== null && lastTs >= firstTs ? lastTs - firstTs : null,
+    inputTokens: usageRecords ? inputTokens : null, outputTokens: usageRecords && completeOutput ? outputTokens : null };
 }
 
-function listSessions(cwd: string): { id: string; title: string; ts: number }[] {
+function listSessions(cwd: string): (SessionInfo & { id: string })[] {
   let files: string[] = [];
   try { files = fs.readdirSync(sessionsDir(cwd)).filter((f) => f.endsWith(".jsonl")); } catch { return []; }
-  const out: { id: string; title: string; ts: number }[] = [];
+  const out: (SessionInfo & { id: string })[] = [];
   for (const f of files) {
     const p = path.join(sessionsDir(cwd), f);
     try {
       const st = fs.statSync(p);
       if (st.size === 0) continue;
-      out.push({ id: f, title: sessionTitle(p), ts: st.mtimeMs });
+      out.push({ id: f, ...sessionInfo(p, st.mtimeMs) });
     } catch { /* skip */ }
   }
   return out.sort((a, b) => b.ts - a.ts);
@@ -419,22 +502,67 @@ function listFiles(cwd: string): string[] {
   }
 }
 
+// A persisted subagent step (session `subagent_steps` entry) as the live
+// `subagent` stream events it stood for.
+function stepEvents(parent: string, st: any): any[] {
+  if (!st.id && (st.name === "error" || st.name === "notice"))
+    return [{ type: "substep", parent, ev: { type: st.name, text: st.result ?? "" } }];
+  const out: any[] = [{ type: "substep", parent, ev: { type: "tool_start", id: st.id, name: st.name, input: st.input } }];
+  if (st.is_error != null)
+    out.push({ type: "substep", parent, ev: { type: "tool_end", id: st.id, is_error: !!st.is_error, content: st.result ?? "" } });
+  return out;
+}
+
+// Auto-wake text is stored in the session's prompt, possibly after queued user text.
+const jobNoticeHeader = /^\[background job #(\d+) finished · exit (-?\d+|\?) · ([^\]\n]+)\] ([\s\S]*?)\nLog: ([^\n]+)\nLast lines:(?:\n|$)/;
+type JobNotice = { type: "job"; id: string; exit: string; duration: string; log: string; detail: string };
+const backgroundJobLog = (output: string) => /^started background job #\d+ \(log: ([^\n]+?)\)\./.exec(output)?.[1];
+type UserTextEvent = { type: "user"; text: string } | JobNotice;
+function userTextEvents(text: string): UserTextEvent[] {
+  const events: UserTextEvent[] = [];
+  for (const part of text.split(/\n\n(?=\[background job #\d+ finished · exit )/)) {
+    const m = jobNoticeHeader.exec(part);
+    if (m) {
+      events.push({ type: "job", id: m[1], exit: m[2], duration: m[3], log: m[5], detail: m[4] + "\nLog: " + m[5] + "\n\n" + part.slice(m[0].length) });
+    } else {
+      const previous = events.at(-1);
+      if (previous?.type === "user") previous.text += "\n\n" + part;
+      else if (previous?.type === "job") previous.detail += "\n\n" + part;
+      else events.push({ type: "user", text: part });
+    }
+  }
+  return events;
+}
+
 // Ordered render events for replaying a saved session (includes user messages).
 function sessionEvents(p: string): any[] {
   const evts: any[] = [];
   let lines: string[] = [];
   try { lines = fs.readFileSync(p, "utf8").split("\n"); } catch { return evts; }
+  const records: any[] = [];
   for (const l of lines) {
     if (!l) continue;
-    let r: any;
-    try { r = JSON.parse(l); } catch { continue; }
+    try { records.push(JSON.parse(l)); } catch { continue; }
+  }
+  // Child steps are written when their `agent` call ends, before the call's own
+  // message: index them first, then replay each under its agent.
+  const steps = new Map<string, any[]>();
+  for (const r of records)
+    if (r.type === "subagent_steps" && Array.isArray(r.steps)) steps.set(r.parent, r.steps);
+  for (const r of records) {
     if (r.type !== "message" || !Array.isArray(r.content)) continue;
     for (const b of r.content) {
-      if (b.type === "text") evts.push({ type: r.role === "user" ? "user" : "assistant", text: b.text });
+      if (b.type === "text" && r.role === "user") evts.push(...userTextEvents(String(b.text ?? "")));
+      else if (b.type === "text") evts.push({ type: "assistant", text: b.text });
       else if (b.type === "thinking") evts.push({ type: "thinking", text: b.thinking ?? b.text ?? "" });
-      else if (b.type === "tool_use") evts.push({ type: "tool", id: b.id, name: b.name, input: b.input, ts: r.ts });
-      else if (b.type === "tool_result")
-        evts.push({ type: "toolresult", id: b.tool_use_id, isError: !!b.is_error, content: typeof b.content === "string" ? b.content : JSON.stringify(b.content), ts: r.ts });
+      else if (b.type === "tool_use") {
+        evts.push({ type: "tool", id: b.id, name: b.name, input: b.input, ts: r.ts });
+        for (const st of steps.get(b.id) ?? []) evts.push(...stepEvents(b.id, st));
+      }
+      else if (b.type === "tool_result") {
+        const content = typeof b.content === "string" ? b.content : JSON.stringify(b.content);
+        evts.push({ type: "toolresult", id: b.tool_use_id, isError: !!b.is_error, content, jobLog: backgroundJobLog(content), ts: r.ts });
+      }
     }
   }
   return evts;
@@ -455,6 +583,11 @@ function buildEnv(cfg: vscode.WorkspaceConfiguration, ctxWindow: number): NodeJS
   const ms = cfg.get<number>("maxSteps", 0);
   if (ms > 0) env.SIRBONE_MAX_STEPS = String(ms);
   if (cfg.get<boolean>("planMode", false)) env.SIRBONE_PLAN = "1";
+  const subModel = cfg.get<string>("subagentModel", "").trim();
+  if (subModel) env.SIRBONE_SUBAGENT_MODEL = subModel;
+  else delete env.SIRBONE_SUBAGENT_MODEL;
+  if (!cfg.get<boolean>("subagents", true)) env.SIRBONE_NO_SUBAGENTS = "1";
+  env.SIRBONE_PERMISSION_MODE = cfg.get<string>("permissionMode", "workspace");
   if (!cfg.get<boolean>("grounding", true)) env.SIRBONE_NO_GROUNDING = "1";
   if (!cfg.get<boolean>("localize", true)) env.SIRBONE_NO_LOCALIZE = "1";
   if (!cfg.get<boolean>("groundContext", true)) env.SIRBONE_NO_GROUND_CONTEXT = "1";
@@ -467,6 +600,136 @@ function buildEnv(cfg: vscode.WorkspaceConfiguration, ctxWindow: number): NodeJS
   return env;
 }
 
+
+// ── Background jobs ──
+// `bash` with background:true outlives the per-turn child, so nobody would watch
+// it. The monitor polls `sirbone jobs --json` (read-only scan of ~/.sirbone/jobs),
+// shows running jobs in a status bar item, notifies when a job THIS extension's
+// chat started finishes, and (sirbone.jobs.autoWake) feeds the result back to
+// that chat as the next user turn.
+interface JobInfo {
+  id: number; command: string | null; log: string; state: "running" | "done";
+  exit: number | null; started_unix: number | null; ended_unix: number | null; elapsed_secs: number;
+}
+
+const fmtDur = (s: number) => {
+  s = Math.max(0, Math.round(s));
+  return s >= 3600 ? `${Math.floor(s / 3600)}h${Math.floor((s % 3600) / 60)}m` : s >= 60 ? `${Math.floor(s / 60)}m${s % 60}s` : `${s}s`;
+};
+const jobElapsed = (j: JobInfo) =>
+  j.state === "running" && j.started_unix ? Date.now() / 1000 - j.started_unix
+    : j.started_unix && j.ended_unix ? j.ended_unix - j.started_unix : j.elapsed_secs;
+
+function tailLines(file: string, n: number): string {
+  try {
+    const fd = fs.openSync(file, "r");
+    try {
+      const size = fs.fstatSync(fd).size, len = Math.min(size, 64 * 1024);
+      const b = Buffer.alloc(len);
+      fs.readSync(fd, b, 0, len, size - len);
+      return b.toString("utf8").replace(/\s+$/, "").split("\n").slice(-n).join("\n");
+    } finally { fs.closeSync(fd); }
+  } catch { return ""; }
+}
+
+class JobMonitor implements vscode.Disposable {
+  private readonly item = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 50);
+  // log path → chat session that launched it (jobs from the TUI/other sessions are not tracked).
+  private tracked = new Map<string, { session: string; at: number; command?: string }>();
+  private running: JobInfo[] = [];
+  private timer: NodeJS.Timeout | undefined;
+  private disposed = false;
+  private readonly cmd = vscode.commands.registerCommand("sirbone.jobs.show", () => this.show());
+
+  constructor(private readonly wake: (session: string, event: JobNotice, text: string) => void) {
+    this.item.command = "sirbone.jobs.show";
+  }
+
+  start() { void this.tick(); }
+
+  track(log: string, session: string, command?: string) {
+    this.tracked.set(log, { session, at: Date.now(), command });
+    clearTimeout(this.timer);
+    void this.tick();
+  }
+
+  dispose() {
+    this.disposed = true;
+    clearTimeout(this.timer);
+    this.item.dispose();
+    this.cmd.dispose();
+  }
+
+  private list(): Promise<JobInfo[]> {
+    const cwd = vscode.workspace.workspaceFolders?.[0].uri.fsPath ?? process.cwd();
+    const cfg = vscode.workspace.getConfiguration("sirbone");
+    const env = buildEnv(cfg, cfg.get<number>("contextWindow", 200000));
+    return new Promise((resolve) => {
+      // An older binary without `jobs` just fails: no jobs, no noise.
+      cp.execFile(resolveBinary(cwd), ["jobs", "--json", "--since-secs", "86400"], { cwd, env, timeout: 5000, maxBuffer: 4 << 20 }, (err, out) => {
+        if (err) return resolve([]);
+        try { const a = JSON.parse(out); resolve(Array.isArray(a) ? a : []); } catch { resolve([]); }
+      });
+    });
+  }
+
+  // One poll at a time: the next is armed only after this one finishes.
+  private async tick() {
+    if (this.disposed) return;
+    const jobs = await this.list();
+    if (this.disposed) return;
+    this.running = jobs.filter((j) => j.state === "running");
+    this.render();
+    for (const j of jobs) {
+      const t = this.tracked.get(j.log);
+      if (j.state !== "done" || !t) continue;
+      this.tracked.delete(j.log); // exactly once
+      this.finished({ ...j, command: j.command ?? t.command ?? null }, t.session);
+    }
+    for (const [log, t] of this.tracked) if (Date.now() - t.at > 86400_000) this.tracked.delete(log);
+    clearTimeout(this.timer);
+    this.timer = setTimeout(() => void this.tick(), this.tracked.size > 0 || this.running.length > 0 ? 2000 : 30000);
+  }
+
+  private finished(j: JobInfo, session: string) {
+    const ok = j.exit === 0;
+    const msg = ok ? `✓ job #${j.id} finished · exit 0` : `✗ job #${j.id} · exit ${j.exit ?? "?"}`;
+    void (ok ? vscode.window.showInformationMessage(msg, "Open log") : vscode.window.showWarningMessage(msg, "Open log"))
+      .then((c) => { if (c === "Open log") this.open(j.log); });
+    const duration = fmtDur(jobElapsed(j));
+    const exit = String(j.exit ?? "?");
+    const tail = tailLines(j.log, 20);
+    const commandAndLog = `${j.command ?? "?"}\nLog: ${j.log}`;
+    const text = `[background job #${j.id} finished · exit ${exit} · ${duration}] ${commandAndLog}\nLast lines:\n${tail}`;
+    this.wake(session, { type: "job", id: String(j.id), exit, duration, log: j.log, detail: commandAndLog + "\n\n" + tail }, text);
+  }
+
+  private render() {
+    const r = this.running;
+    if (!r.length) return this.item.hide();
+    if (r.length === 1) {
+      const c = (r[0].command ?? "?").replace(/\s+/g, " ");
+      this.item.text = `$(sync~spin) #${r[0].id} ${c.length > 24 ? c.slice(0, 23) + "…" : c} ${fmtDur(jobElapsed(r[0]))}`;
+    } else {
+      this.item.text = `$(sync~spin) ${r.length} jobs ${fmtDur(Math.max(...r.map(jobElapsed)))}`;
+    }
+    this.item.tooltip = r.map((j) => `#${j.id} ${j.command ?? "?"}`).join("\n");
+    this.item.show();
+  }
+
+  private open(log: string) {
+    void vscode.workspace.openTextDocument(vscode.Uri.file(log)).then((d) => vscode.window.showTextDocument(d, { preview: true }), () => {});
+  }
+
+  private async show() {
+    if (this.running.length === 1) return this.open(this.running[0].log);
+    const pick = await vscode.window.showQuickPick(
+      this.running.map((j) => ({ label: `#${j.id} ${j.command ?? "?"}`, description: fmtDur(jobElapsed(j)), log: j.log })),
+      { placeHolder: "Open job log" }
+    );
+    if (pick) this.open(pick.log);
+  }
+}
 // Chat lives as a webview view in the Sir Bone container.
 class ChatViewProvider implements vscode.WebviewViewProvider {
   private view?: vscode.WebviewView;
@@ -475,12 +738,28 @@ class ChatViewProvider implements vscode.WebviewViewProvider {
   private activeChild: cp.ChildProcess | null = null;
   // Temp files for images pasted into the composer, flushed into the next turn.
   private pendingImages: string[] = [];
+  readonly jobs = new JobMonitor((session, event, text) => this.wake(session, event, text));
 
   constructor(private readonly extensionUri: vscode.Uri) {}
 
   reset() {
+    if (this.busy) { void vscode.window.showInformationMessage("Wait for the current response before starting a new chat."); return; }
     this.sessionPath = undefined;
     this.view?.webview.postMessage({ type: "cleared" });
+  }
+
+  // Report completion immediately. The model receives job output with the next
+  // turn when auto-wake is enabled.
+  private wakes: string[] = [];
+  private wake(session: string, event: JobNotice, text: string) {
+    if (session !== this.sessionPath) return;
+    this.view?.webview.postMessage(event);
+    if (!vscode.workspace.getConfiguration("sirbone").get<boolean>("jobs.autoWake", true)) return;
+    this.wakes.push(text);
+    if (!this.busy) this.flushWakes();
+  }
+  private flushWakes() {
+    this.view?.webview.postMessage({ type: "idle", wakes: this.wakes.splice(0) });
   }
 
   // Push live provider/model (from `sirbone doctor`) + quota to the status bar.
@@ -490,6 +769,7 @@ class ChatViewProvider implements vscode.WebviewViewProvider {
     const cwd = vscode.workspace.workspaceFolders?.[0].uri.fsPath ?? process.cwd();
     const bin = resolveBinary(cwd);
     v.webview.postMessage({ type: "status", quota: readQuota() });
+    v.webview.postMessage({ type: "permMode", mode: vscode.workspace.getConfiguration("sirbone").get<string>("permissionMode", "workspace") });
     readDoctor(bin, cwd, buildEnv(vscode.workspace.getConfiguration("sirbone"), vscode.workspace.getConfiguration("sirbone").get<number>("contextWindow", 200000)), (m) => v.webview.postMessage({ type: "meta", ...m }));
   }
 
@@ -521,12 +801,33 @@ class ChatViewProvider implements vscode.WebviewViewProvider {
       if (msg?.type === "settings")
         return void vscode.commands.executeCommand("workbench.action.openSettings", "@ext:sirbone.sirbone-vscode");
       if (msg?.type === "signIn") { signIn().then(refreshMeta); return; }
+      if (msg?.type === "setModel") { vscode.commands.executeCommand("sirbone.setModel"); return; }
+      if (msg?.type === "setPermMode") { vscode.commands.executeCommand("sirbone.setPermissionMode"); return; }
       if (msg?.type === "setThinking") {
         vscode.commands.executeCommand("sirbone.setThinkingLevel").then(refreshMeta);
         return;
       }
       if (msg?.type === "history")
         return void view.webview.postMessage({ type: "sessions", list: listSessions(cwd) });
+      if (msg?.type === "deleteSession") {
+        const id = String(msg.id ?? "");
+        if (id !== path.basename(id) || !id.endsWith(".jsonl")) return;
+        const p = path.join(sessionsDir(cwd), id);
+        if (this.busy) { void vscode.window.showInformationMessage("Wait for the current response before deleting a chat."); return; }
+        void (async () => {
+          const choice = await vscode.window.showWarningMessage("Delete this chat?", { modal: true, detail: sessionInfo(p, 0).title }, "Delete");
+          if (choice !== "Delete") return;
+          if (this.busy) { void vscode.window.showInformationMessage("Wait for the current response before deleting a chat."); return; }
+          try {
+            await vscode.workspace.fs.delete(vscode.Uri.file(p), { useTrash: true });
+            if (this.sessionPath === p) this.reset();
+            void view.webview.postMessage({ type: "sessions", list: listSessions(cwd) });
+          } catch (e) {
+            void vscode.window.showErrorMessage(`Could not delete chat: ${e instanceof Error ? e.message : String(e)}`);
+          }
+        })();
+        return;
+      }
       if (msg?.type === "files")
         return void view.webview.postMessage({ type: "files", list: listFiles(cwd) });
       if (msg?.type === "skills")
@@ -540,14 +841,15 @@ class ChatViewProvider implements vscode.WebviewViewProvider {
         return void view.webview.postMessage({ type: "config", skills: listSkills(cwd), mcp: listMcp(cwd) });
       }
       if (msg?.type === "open") {
+        if (this.busy) { void vscode.window.showInformationMessage("Wait for the current response before switching chats."); return; }
         const p = path.join(sessionsDir(cwd), path.basename(String(msg.id)));
         this.sessionPath = p;
-        return void view.webview.postMessage({ type: "load", title: sessionTitle(p), events: sessionEvents(p) });
+        return void view.webview.postMessage({ type: "load", title: sessionInfo(p, 0).title, events: sessionEvents(p) });
       }
       if (msg?.type === "reset") return this.reset();
       // Route a prompt answer back to the running child's stdin control channel.
       if (msg?.type === "promptReply") {
-        const line = JSON.stringify({ type: "reply", id: msg.id, index: msg.index, text: msg.text }) + "\n";
+        const line = JSON.stringify({ type: "reply", id: msg.id, index: msg.index, text: msg.text, answers: msg.answers }) + "\n";
         try { this.activeChild?.stdin?.write(line); } catch { /* child gone */ }
         return;
       }
@@ -562,8 +864,19 @@ class ChatViewProvider implements vscode.WebviewViewProvider {
           this.pendingImages.push(file);
           view.webview.postMessage({ type: "attached", label: `image_${this.pendingImages.length}` });
         } catch (e: any) {
-          view.webview.postMessage({ type: "error", text: `attach failed: ${e.message}` });
+          view.webview.postMessage({ type: "attachError", text: `attach failed: ${e.message}` });
         }
+        return;
+      }
+      // Mid-run input: a steer rides the child's stdin control channel; stop is
+      // SIGINT, which sirbone's ctrl_c handler turns into a clean cancel.
+      if (msg?.type === "steer") {
+        const line = JSON.stringify({ type: "steer", text: String(msg.text ?? ""), interrupt: !!msg.interrupt }) + "\n";
+        try { this.activeChild?.stdin?.write(line); } catch { /* child gone */ }
+        return;
+      }
+      if (msg?.type === "stop") {
+        try { this.activeChild?.kill("SIGINT"); } catch { /* child gone */ }
         return;
       }
       if (msg?.type !== "ask" || this.busy) return;
@@ -571,10 +884,12 @@ class ChatViewProvider implements vscode.WebviewViewProvider {
       if (!text) return;
       this.busy = true;
       if (!this.sessionPath) this.sessionPath = newSessionPath(cwd);
-      const images = this.pendingImages.splice(0);
-      this.activeChild = runTurn(view.webview, cwd, this.sessionPath, text, images, () => {
+      const images = msg.automatic ? [] : this.pendingImages.splice(0);
+      const sessionPath = this.sessionPath;
+      this.activeChild = runTurn(view.webview, cwd, this.sessionPath, text, images, (log, command) => this.jobs.track(log, sessionPath, command), () => {
         this.busy = false;
         this.activeChild = null;
+        this.flushWakes();
       });
     });
   }
@@ -594,6 +909,7 @@ function runTurn(
   sessionPath: string,
   prompt: string,
   images: string[],
+  onJob: (log: string, command?: string) => void,
   done: () => void
 ) {
   const cfg = vscode.workspace.getConfiguration("sirbone");
@@ -611,6 +927,7 @@ function runTurn(
   const child = cp.spawn(bin, ["-p", "--output-format", "stream-json", "--input-format", "stream-json", "--session", sessionPath, ...imageArgs, ...extra, prompt], { cwd, env });
 
   let sawResult = false;
+  const bashCmds = new Map<string, string | undefined>();
   let buf = "";
   let err = "";
   const handle = (line: string) => {
@@ -621,11 +938,21 @@ function runTurn(
     switch (e.type) {
       case "text": webview.postMessage({ type: "stream_text", text: e.text }); break;
       case "thinking": webview.postMessage({ type: "stream_thinking", text: e.text }); break;
-      case "tool_start": webview.postMessage({ type: "tool", id: e.id, name: e.name, input: e.input, ts: new Date().toISOString() }); break;
-      case "tool_end": webview.postMessage({ type: "toolresult", id: e.id, isError: !!e.is_error, content: e.content, ts: new Date().toISOString() }); break;
+      case "tool_start": if (e.name === "bash") bashCmds.set(e.id, typeof e.input?.command === "string" ? e.input.command : undefined); webview.postMessage({ type: "tool", id: e.id, name: e.name, input: e.input, ts: new Date().toISOString() }); break;
+      case "tool_end": {
+        const jobLog = bashCmds.has(e.id) ? backgroundJobLog(String(e.content ?? "")) : undefined;
+        webview.postMessage({ type: "toolresult", id: e.id, isError: !!e.is_error, content: e.content, jobLog, ts: new Date().toISOString() });
+        if (jobLog) onJob(jobLog, bashCmds.get(e.id));
+        bashCmds.delete(e.id);
+        break;
+      }
+      // A child step of an `agent` call, shown in the agent map.
+      case "subagent": webview.postMessage({ type: "substep", parent: e.parent, ev: e.event }); break;
       case "ctx": { const p = pct(Number(e.used)); if (p != null) webview.postMessage({ type: "stream_ctx", ctxPct: p }); break; }
       case "ask": webview.postMessage({ type: "prompt", id: e.id, prompt: e.prompt }); break;
       case "error": webview.postMessage({ type: "error", text: e.text }); break;
+      case "steered": webview.postMessage({ type: "steered", text: e.text, interrupted: !!e.interrupted }); break;
+      case "cancelled": webview.postMessage({ type: "cancelled" }); break;
       case "result": {
         sawResult = true;
         webview.postMessage({ type: "done", usage: e.usage, ctxPct: pct(Number(e.usage?.peak_context ?? 0)), quota: readQuota() });
@@ -642,7 +969,22 @@ function runTurn(
       buf = buf.slice(nl + 1);
     }
   });
-  child.stderr.on("data", (d) => (err += d.toString()));
+  // stderr is kept for the exit diagnosis, but `warning:` lines are surfaced as
+  // they arrive — otherwise a run that succeeds (e.g. an image sent to a model
+  // not known to read images) would swallow the only signal the user had.
+  let errLine = "";
+  child.stderr.on("data", (d) => {
+    const chunk = d.toString();
+    err += chunk;
+    errLine += chunk;
+    let nl: number;
+    while ((nl = errLine.indexOf("\n")) >= 0) {
+      const line = errLine.slice(0, nl).trim();
+      errLine = errLine.slice(nl + 1);
+      const w = /^warning:\s*(.*)$/i.exec(line);
+      if (w) webview.postMessage({ type: "notice", text: w[1] });
+    }
+  });
 
   let spawnFailed = false;
   child.on("error", (e: NodeJS.ErrnoException) => {
@@ -654,6 +996,13 @@ function runTurn(
     done();
   });
   child.on("close", (code) => {
+    // The pasted images were copied into the session store by `--image`; the
+    // temp spill directories are ours to remove.
+    for (const p of images) {
+      if (path.basename(path.dirname(p)).startsWith("sirbone-paste-")) {
+        fs.rm(path.dirname(p), { recursive: true, force: true }, () => {});
+      }
+    }
     if (spawnFailed) return;
     if (buf.trim()) handle(buf);
     if (!sawResult) {
@@ -719,10 +1068,15 @@ function getHtml(webview: vscode.Webview, a: Assets, cspNonce: string): string {
   .hist-head { display: flex; align-items: center; justify-content: space-between;
                padding: 10px 12px; border-bottom: 1px solid var(--border); font-weight: 600; font-size: 12px; color: var(--muted); }
   #hist-list { flex: 1; overflow-y: auto; padding: 6px; }
-  .hist-item { display: flex; align-items: baseline; gap: 8px; padding: 9px 10px; border-radius: 8px; cursor: pointer; }
+  .hist-item { display: flex; align-items: center; gap: 8px; padding: 9px 10px; border-radius: 8px; cursor: pointer; }
   .hist-item:hover { background: var(--code-bg); }
-  .hist-title { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .hist-content { flex: 1; min-width: 0; }
+  .hist-title { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .hist-time { flex: none; color: var(--muted); font-size: 11px; }
+  .hist-metrics { color: var(--muted); font-size: 11px; margin-top: 3px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .hist-delete { flex: none; padding: 3px; color: var(--muted); background: none; border: 0; cursor: pointer; border-radius: 4px; }
+  .hist-delete:hover, .hist-delete:focus-visible { color: var(--fg); background: var(--field); }
+  .hist-delete svg { display: block; width: 15px; height: 15px; }
   .hist-empty { color: var(--muted); text-align: center; padding: 24px; font-size: 12px; }
 
   /* Settings panel */
@@ -782,9 +1136,29 @@ function getHtml(webview: vscode.Webview, a: Assets, cspNonce: string): string {
   @media (prefers-reduced-motion: reduce) { .row.streaming::after { animation: none; } }
   .err { align-self: stretch; color: var(--danger); font-size: 12px; }
   .err::before { content: '⚠ '; }
+  .notice { align-self: stretch; color: var(--warn); font-size: 12px; }
+  .notice::before { content: '⚠ '; }
+  .notice.steer { color: var(--muted); }
+  .notice.steer::before { content: ''; }
 
   /* Markdown (assistant) */
   .assistant { align-self: stretch; line-height: 1.6; word-break: break-word; }
+  /* Copy button per code block (like Claude Code / Codex panels) */
+  .assistant .codeblock { position: relative; }
+  .copy-code { position: absolute; top: 6px; right: 6px; background: none; border: 1px solid var(--border);
+               border-radius: 5px; color: var(--muted); cursor: pointer; padding: 3px;
+               display: none; place-items: center; z-index: 1; }
+  .assistant .codeblock:hover .copy-code, .copy-code:focus-visible { display: grid; }
+  .copy-code:hover { color: var(--fg); background: var(--code-bg); }
+  .copy-code svg { width: 14px; height: 14px; display: block; }
+  .copy-code.ok { color: var(--ok); border-color: var(--ok); }
+  /* Per-message action bar, bottom-left (copy whole message) */
+  .msg-actions { display: flex; gap: 2px; margin-top: 2px; }
+  .msg-actions .copy-msg { background: none; border: none; color: var(--muted); cursor: pointer;
+                           padding: 3px 5px; border-radius: 5px; display: grid; place-items: center; }
+  .msg-actions .copy-msg:hover { background: var(--code-bg); color: var(--fg); }
+  .msg-actions .copy-msg svg { width: 14px; height: 14px; display: block; }
+  .msg-actions .copy-msg.ok { color: var(--ok); }
   .assistant > :first-child { margin-top: 0; }
   .assistant > :last-child { margin-bottom: 0; }
   .assistant p { margin: 6px 0; }
@@ -806,7 +1180,7 @@ function getHtml(webview: vscode.Webview, a: Assets, cspNonce: string): string {
   .mmfail code { font-family: var(--vscode-editor-font-family); font-size: .9em; white-space: pre; }
 
   /* Tool box (TUI / Claude Code style): bold larger name + labeled IN/OUT rows */
-  .tool { align-self: stretch; margin: 2px 0; }
+  .tool { align-self: stretch; margin: 2px 0; cursor: pointer; }
   .t-head { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; }
   .t-head .ic { color: var(--accent); width: 15px; height: 15px; }
   .t-name { font-weight: 700; font-size: 13.5px; color: var(--fg); font-family: var(--vscode-editor-font-family); }
@@ -814,6 +1188,7 @@ function getHtml(webview: vscode.Webview, a: Assets, cspNonce: string): string {
   .t-io { border: 1px solid var(--border); border-radius: 10px; overflow: hidden;
           font-family: var(--vscode-editor-font-family); font-size: 12px; background: var(--code-bg); }
   .t-line { display: flex; gap: 10px; padding: 8px 11px; align-items: baseline; }
+  .tool .t-line { padding: 4px 11px; }
   .t-inline { background: color-mix(in srgb, var(--fg) 4%, transparent); }
   .t-outline { border-top: 1px solid var(--border); }
   .t-io:has(.t-out:empty) .t-outline { display: none; }
@@ -821,21 +1196,62 @@ function getHtml(webview: vscode.Webview, a: Assets, cspNonce: string): string {
            letter-spacing: .5px; border: 1px solid var(--border); border-radius: 5px; padding: 1px 0; background: var(--field); }
   .t-in { color: var(--fg); white-space: pre-wrap; word-break: break-all; flex: 1; min-width: 0; }
   .t-out { color: var(--muted); flex: 1; min-width: 0; }
+  /* Clipped (default): IN and OUT are one line each with ellipsis on the right;
+     the full text stays in the title tooltip and behind a click. */
+  .tool:not(.expanded) .t-in,
+  .tool:not(.expanded) .t-out { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .tool.expanded .t-line:not(.job-summary) { flex-direction: column; align-items: stretch; }
+  .tool.expanded .t-in { white-space: pre-wrap; word-break: break-all; }
+  .tool.expanded { cursor: default; }
+  /* Chevron in the head marks the clipped/expanded state. */
+  .t-chev { flex: none; color: var(--muted); font-size: 10px; }
+  .tool:not(.expanded) .t-chev::after { content: '▸'; }
+  .tool.expanded .t-chev::after { content: '▾'; }
   .tool.err .t-io { border-color: var(--danger); }
   .tool.err .t-outline .t-lbl { color: var(--danger); border-color: var(--danger); }
   .tool.err .t-out { color: var(--danger); }
+  /* Steps inside each expandable agent branch. */
+  .t-step { color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .t-step .smark { display: inline-block; width: 14px; }
+  .t-step.ok .smark { color: var(--accent, var(--fg)); }
+  .t-step.err, .t-step.err .smark { color: var(--danger); }
   .t-outbody { white-space: pre-wrap; word-break: break-word; max-height: 240px; overflow: auto; }
-  .t-expand { display: block; margin-top: 4px; background: none; border: none; color: var(--accent);
-              cursor: pointer; font: inherit; font-size: 11px; padding: 0; }
 
-  /* Todo checklist (todo tool): live plan view, Claude Code style */
-  .todo-list { display: flex; flex-direction: column; gap: 3px; }
-  .todo-item { color: var(--fg); }
-  .todo-item .tmark { display: inline-block; width: 1.3em; color: var(--muted); }
-  .todo-item.completed { color: var(--muted); text-decoration: line-through; }
-  .todo-item.completed .tmark { color: var(--ok, #3fb950); text-decoration: none; }
-  .todo-item.in_progress { font-weight: 700; }
-  .todo-item.in_progress .tmark { color: var(--accent); }
+  .activity-panel { max-height: min(36vh, 360px); overflow: auto; padding: 8px 10px;
+                    margin-bottom: 8px; border: 1px solid var(--border); border-radius: 8px;
+                    background: var(--vscode-editorWidget-background, var(--code-bg)); }
+  .activity-panel h2 { margin: 0 0 6px; font-size: 12px; font-weight: 600; }
+  .activity-toggle { min-height: 24px; padding: 0 5px; border-radius: 4px; }
+  .activity-toggle[hidden] { display: none; }
+  .activity-toggle[aria-expanded="true"] { background: var(--code-bg); color: var(--fg); }
+  .activity-toggle:focus-visible, .activity-panel summary:focus-visible {
+    outline: 1px solid var(--vscode-focusBorder, var(--accent)); outline-offset: 2px;
+  }
+  .activity-status { font-size: 11px; color: var(--muted); }
+  .todo-list, .agent-branches { list-style: none; padding: 0; margin: 0; }
+  .todo-item { display: flex; gap: 6px; padding: 3px 0; overflow-wrap: anywhere; }
+  .todo-item .tmark { flex: none; width: 1em; }
+  .todo-item.completed { color: var(--muted); }
+  .todo-item.completed .tmark { color: var(--ok); }
+  .todo-item.in_progress .tmark, .agent-state.running { color: var(--accent); }
+  .agent-state.completed { color: var(--ok); }
+  .agent-state.failed, .job-output.failed summary { color: var(--danger); }
+  .agent-root { font-size: 12px; font-weight: 600; }
+  .agent-branches { border-left: 1px solid var(--border); margin: 4px 0 2px 6px; }
+  .agent-branches li { position: relative; padding: 3px 0 3px 14px; min-width: 0; }
+  .agent-branches li::before { content: ""; position: absolute; left: 0; top: 12px; width: 10px; border-top: 1px solid var(--border); }
+  .activity-panel summary { cursor: pointer; overflow-wrap: anywhere; }
+  .agent-state { margin-left: 6px; }
+  .agent-detail { margin: 5px 0; color: var(--muted); overflow-wrap: anywhere; }
+  .agent-detail .t-step { white-space: normal; }
+  .agent-detail pre, .job-output pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 160px;
+                                     overflow: auto; margin: 6px 0 0; font-size: 11px; }
+  .job-output { color: var(--muted); }
+  .job-output > summary { cursor: pointer; overflow-wrap: anywhere; padding: 4px 11px; }
+  .job-output > summary::after { content: '▸'; flex: none; }
+  .job-output[open] > summary::after { content: '▾'; }
+  .job-output > summary:focus-visible { outline: 1px solid var(--vscode-focusBorder, var(--accent)); outline-offset: -2px; }
+  .job-output > pre { padding: 0 11px 8px; }
 
   /* Composer */
   #busy { display: none; }
@@ -871,9 +1287,22 @@ function getHtml(webview: vscode.Webview, a: Assets, cspNonce: string): string {
   #send:hover { opacity: .88; }
   #send svg { width: 16px; height: 16px; }
   #send .spin { display: none; }
-  body:has(#busy:checked) #send { pointer-events: none; }
+  #send .stop { display: none; }
+  /* Mid-run the button is a stop: an X over a spinning ring. */
+  body:has(#busy:checked) #send { position: relative; }
   body:has(#busy:checked) #send .arrow { display: none; }
-  body:has(#busy:checked) #send .spin { display: block; animation: spin .8s linear infinite; }
+  body:has(#busy:checked) #send .stop { display: block; }
+  body:has(#busy:checked) #send .spin { display: block; position: absolute; inset: 3px; width: 24px; height: 24px;
+                                        opacity: .55; animation: spin .8s linear infinite; }
+  /* One-line strip above the input: the message queued for after the run. */
+  #queued { display: flex; align-items: center; gap: 6px; margin: 0 2px 6px; padding: 3px 8px;
+            font-size: 11px; color: var(--muted); background: var(--field);
+            border: 1px solid var(--border); border-radius: 6px; }
+  #queued[hidden] { display: none; }
+  #queued .q-label { flex: none; color: var(--accent); }
+  #queued .q-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #queued button { flex: none; border: 0; background: transparent; color: var(--muted); cursor: pointer; padding: 0 2px; font: inherit; }
+  #queued button:hover { color: var(--vscode-foreground); }
   @keyframes spin { to { transform: rotate(360deg); } }
 
   /* Status bar + hint */
@@ -881,30 +1310,52 @@ function getHtml(webview: vscode.Webview, a: Assets, cspNonce: string): string {
   #statusbar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
                font-size: 11px; color: var(--muted); padding: 0 4px 8px; }
   .sb { display: inline-flex; align-items: center; gap: 4px; }
-  .sb[title*="thinking"] { cursor: pointer; }
-  .sb[title*="thinking"]:hover { color: var(--accent); }
+  .model-action { cursor: pointer; color: inherit; font: inherit; border: 0; background: transparent; padding: 0; }
+  .model-action:hover { color: var(--accent); }
+  #perm-mode.full-access { color: var(--danger); font-weight: 600; }
+  #perm-mode.read-only { color: var(--accent); }
   .ctxbar { width: 40px; height: 4px; border-radius: 2px; background: var(--code-bg); overflow: hidden; }
   #ctxfill { display: block; height: 100%; width: 0%; background: var(--ok); transition: width .3s, background .3s; }
   #statusbar #stat { margin-left: auto; }
   #hint { display: flex; gap: 12px; flex-wrap: wrap; font-size: 11px; color: var(--muted); padding: 6px 4px 0; }
   kbd { font-family: var(--vscode-editor-font-family); font-size: 10px; background: var(--code-bg);
         border: 1px solid var(--border); border-radius: 4px; padding: 0 4px; }
-  .prompt-back { position: fixed; inset: 0; background: rgba(0,0,0,.45); display: flex;
+  .prompt-back { position: fixed; inset: 0; background: rgba(0,0,0,.5); display: flex;
         align-items: center; justify-content: center; z-index: 50; }
   .prompt-box { background: var(--vscode-editorWidget-background, var(--code-bg)); border: 1px solid var(--border);
-        border-radius: 8px; padding: 14px; width: min(88%, 460px); display: flex; flex-direction: column; gap: 8px;
-        box-shadow: 0 8px 30px rgba(0,0,0,.4); }
-  .prompt-box.perm { border-color: var(--danger); }
-  .prompt-title { font-size: 13px; font-weight: 600; }
-  .prompt-detail { margin: 0; padding: 8px; background: var(--code-bg); border-radius: 6px; font-size: 12px;
-        white-space: pre-wrap; word-break: break-word; max-height: 140px; overflow: auto; }
-  .prompt-opt { text-align: left; padding: 7px 10px; border: 1px solid var(--border); border-radius: 6px;
-        background: var(--vscode-button-secondaryBackground, transparent); color: var(--fg); cursor: pointer; font-size: 12px; }
-  .prompt-opt:hover, .prompt-opt:focus { border-color: var(--accent); outline: none; }
-  .prompt-row { display: flex; gap: 6px; align-items: center; }
-  .prompt-row .prompt-opt { white-space: nowrap; }
-  .prompt-in { flex: 1; min-width: 0; padding: 6px 8px; border: 1px solid var(--border); border-radius: 6px;
+        border-radius: 12px; padding: 16px; width: min(92%, 520px); max-height: 90vh; overflow: auto;
+        display: flex; flex-direction: column; gap: 10px; box-shadow: 0 12px 40px rgba(0,0,0,.45); outline: none; }
+  .prompt-box.perm { border-color: color-mix(in srgb, var(--danger) 60%, var(--border)); }
+  .prompt-head { display: flex; }
+  .prompt-badge { font-size: 10px; text-transform: uppercase; letter-spacing: .06em; color: var(--accent);
+        border: 1px solid color-mix(in srgb, var(--accent) 45%, transparent); border-radius: 999px; padding: 1px 8px; }
+  .prompt-box.perm .prompt-badge { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 45%, transparent); }
+  .prompt-title { font-size: 14px; font-weight: 600; line-height: 1.35; }
+  .prompt-sub { font-size: 12px; opacity: .8; white-space: pre-wrap; }
+  .prompt-detail { margin: 0; padding: 8px 10px; background: var(--code-bg); border-radius: 8px; font-size: 12px;
+        border-left: 3px solid var(--danger); font-family: var(--vscode-editor-font-family);
+        white-space: pre-wrap; word-break: break-word; max-height: 160px; overflow: auto; }
+  .prompt-cards { display: flex; flex-direction: column; gap: 8px; }
+  .pcard { display: flex; gap: 10px; align-items: flex-start; padding: 10px 12px; border: 1px solid var(--border);
+        border-radius: 10px; cursor: pointer; background: transparent; transition: border-color .12s, background .12s; }
+  .pcard:hover { border-color: color-mix(in srgb, var(--accent) 60%, var(--border)); }
+  .pcard:focus, .pcard:focus-within { border-color: var(--accent); outline: none;
+        background: color-mix(in srgb, var(--accent) 8%, transparent); }
+  .pcard-num { flex: none; width: 18px; height: 18px; border-radius: 5px; display: grid; place-items: center;
+        font-size: 10px; border: 1px solid var(--border); opacity: .75; margin-top: 1px; }
+  .pcard:focus .pcard-num { border-color: var(--accent); color: var(--accent); opacity: 1; }
+  .pcard-main { display: flex; flex-direction: column; gap: 3px; min-width: 0; flex: 1; }
+  .pcard-label { font-size: 13px; font-weight: 600; }
+  .pcard-desc { font-size: 12px; opacity: .72; line-height: 1.4; }
+  .pcard-glob { margin-top: 4px; }
+  .prompt-other { display: flex; gap: 8px; align-items: center; }
+  .prompt-in { flex: 1; min-width: 0; padding: 7px 10px; border: 1px solid var(--border); border-radius: 8px;
         background: var(--code-bg); color: var(--fg); font-family: var(--vscode-editor-font-family); font-size: 12px; }
+  .prompt-in:focus { border-color: var(--accent); outline: none; }
+  .prompt-btn { padding: 7px 14px; border: 1px solid var(--border); border-radius: 8px; cursor: pointer; font-size: 12px;
+        background: var(--vscode-button-secondaryBackground, transparent); color: var(--vscode-button-secondaryForeground, var(--fg)); }
+  .prompt-btn:hover, .prompt-btn:focus { border-color: var(--accent); outline: none; }
+  .prompt-hint { font-size: 11px; opacity: .55; }
 </style>
 </head>
 <body>
@@ -917,6 +1368,12 @@ function getHtml(webview: vscode.Webview, a: Assets, cspNonce: string): string {
     <symbol id="i-plus" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14"/><path d="M12 5v14"/></symbol>
     <symbol id="i-gear" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></symbol>
     <symbol id="i-close" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></symbol>
+    <symbol id="i-trash" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18M8 6V4h8v2m3 0-1 14H6L5 6m5 4v6m4-6v6"/></symbol>
+    <symbol id="i-copy" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></symbol>
+    <symbol id="i-plan" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m3 6 2 2 4-4m3 3h9M3 13l2 2 4-4m3 3h9m-9 7h9"/><circle cx="6" cy="21" r="1"/></symbol>
+    <symbol id="i-agents" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="2" width="6" height="5" rx="1"/><rect x="2" y="17" width="6" height="5" rx="1"/><rect x="16" y="17" width="6" height="5" rx="1"/><path d="M12 7v5m-7 5v-5h14v5"/></symbol>
+    <symbol id="i-shield" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></symbol>
   </defs></svg>
 
   <input type="checkbox" id="busy" />
@@ -977,28 +1434,43 @@ function getHtml(webview: vscode.Webview, a: Assets, cspNonce: string): string {
   </div>
 
   <div id="bar">
+    <section id="plan-panel" class="activity-panel" aria-labelledby="plan-title" tabindex="-1" hidden>
+      <h2 id="plan-title">Plan</h2>
+      <ul id="plan-items" class="todo-list" role="list"></ul>
+    </section>
+    <section id="agents-panel" class="activity-panel" aria-labelledby="agents-title" tabindex="-1" hidden>
+      <h2 id="agents-title">Agent map</h2>
+      <div class="agent-root">Main agent</div>
+      <ul id="agent-branches" class="agent-branches" role="list"></ul>
+    </section>
     <div id="statusbar">
       <span class="sb" title="Provider"><svg class="ic"><use href="#i-server"/></svg><span id="provider">—</span></span>
-      <span class="sb" title="Model — click to change thinking level"><svg class="ic"><use href="#i-cpu"/></svg><span id="model">—</span></span>
+      <span class="sb"><svg class="ic"><use href="#i-cpu"/></svg><button class="model-action" id="model" title="Choose model">—</button> <button class="model-action" id="thinking-level" title="Choose thinking level">(off)</button></span>
       <span class="sb" title="Context usage (peak vs window)"><svg class="ic"><use href="#i-gauge"/></svg><span class="ctxbar"><span id="ctxfill"></span></span><span id="ctxpct">—</span></span>
+      <span class="sb" title="Permission mode — click to change"><svg class="ic"><use href="#i-shield"/></svg><button class="model-action" id="perm-mode">workspace</button></span>
       <span class="sb" title="5-hour quota window"><svg class="ic"><use href="#i-clock"/></svg><span id="quota">—</span></span>
+      <button type="button" class="sb model-action activity-toggle" id="plan-toggle" aria-controls="plan-panel" aria-expanded="false" hidden><svg class="ic" aria-hidden="true"><use href="#i-plan"/></svg><span id="plan-count" role="status"></span></button>
+      <button type="button" class="sb model-action activity-toggle" id="agents-toggle" aria-controls="agents-panel" aria-expanded="false" hidden><svg class="ic" aria-hidden="true"><use href="#i-agents"/></svg><span id="agent-count" role="status"></span></button>
       <span id="stat"></span>
     </div>
     <div id="composer-wrap">
       <div id="suggest" hidden></div>
       <div id="pills" hidden></div>
+      <div id="queued" hidden><span class="q-label">Queued</span><span class="q-text" id="q-text"></span><button id="q-drop" title="Drop queued message">✕</button></div>
       <div id="composer">
         <textarea id="inp" rows="1" placeholder="Ask sirbone…   ( / commands · @ files · ⌘V image )"></textarea>
-        <button id="send" title="Send (Enter)">
+        <button id="send" title="Send (Enter) · while running: stop, or interrupt with the draft">
           <svg class="arrow" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5"/><path d="M5 12l7-7 7 7"/></svg>
           <svg class="spin" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M12 3a9 9 0 1 0 9 9"/></svg>
+          <svg class="stop" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"><path d="M8 8l8 8"/><path d="M16 8l-8 8"/></svg>
         </button>
       </div>
     </div>
     <div id="hint">
       <span><kbd>/</kbd> commands</span>
       <span><kbd>@</kbd> files</span>
-      <span><kbd>Enter</kbd> send</span>
+      <span><kbd>Enter</kbd> send · steer while running</span>
+      <span><kbd>⌥↵</kbd> queue</span>
       <span><kbd>⇧↵</kbd> newline</span>
     </div>
   </div>
@@ -1007,8 +1479,9 @@ function getHtml(webview: vscode.Webview, a: Assets, cspNonce: string): string {
   <template id="t-assistant"><div class="row assistant"></div></template>
   <template id="t-thinking"><div class="row thinking"></div></template>
   <template id="t-err"><div class="row err"></div></template>
+  <template id="t-notice"><div class="row notice"></div></template>
   <template id="t-tool"><div class="row tool">
-    <div class="t-head"><svg class="ic"><use href="#i-wrench"/></svg><span class="t-name"></span><span class="t-meta"></span></div>
+    <div class="t-head"><svg class="ic"><use href="#i-wrench"/></svg><span class="t-name"></span><span class="t-meta"></span><span class="t-chev"></span></div>
     <div class="t-io">
       <div class="t-line t-inline"><span class="t-lbl">IN</span><span class="t-in"></span></div>
       <div class="t-line t-outline"><span class="t-lbl">OUT</span><span class="t-out"></span></div>
@@ -1031,7 +1504,9 @@ function getHtml(webview: vscode.Webview, a: Assets, cspNonce: string): string {
   const ctxfill = $('ctxfill'), ctxpct = $('ctxpct'), quotaEl = $('quota'), providerEl = $('provider'), modelEl = $('model');
   const clone = (kind) => $('t-' + kind).content.firstElementChild.cloneNode(true);
   const fmt = (n) => n >= 1000 ? (n / 1000).toFixed(n >= 10000 ? 0 : 1) + 'k' : String(n);
-  const hhmm = (ts) => { const m = String(ts || '').match(/T(\\d\\d:\\d\\d)/); return m ? m[1] : ''; };
+  // Local wall clock (system zone + DST): live events carry UTC ISO strings,
+  // replayed ones the stored offset — slicing the text showed UTC for the former.
+  const hhmm = (ts) => { const d = new Date(ts || ''); return isNaN(d.getTime()) ? '' : String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0'); };
 
   const light = document.body.classList.contains('vscode-light');
   $('hljs-light').disabled = !light;
@@ -1071,6 +1546,7 @@ function getHtml(webview: vscode.Webview, a: Assets, cspNonce: string): string {
   const add = (kind, text, extra) => { const el = clone(kind); if (extra) el.classList.add(extra); el.textContent = text; end.before(el); stick(); };
 
   const renderMarkdownInto = (el, text) => {
+    el.dataset.raw = text || '';
     el.innerHTML = DOMPurify.sanitize(marked.parse(text || ''));
     el.querySelectorAll('code.language-mermaid').forEach((code) => {
       const pre = document.createElement('pre'); pre.className = 'mermaid'; pre.textContent = code.textContent;
@@ -1079,8 +1555,55 @@ function getHtml(webview: vscode.Webview, a: Assets, cspNonce: string): string {
     el.querySelectorAll('pre code').forEach((c) => { if (!c.closest('.mermaid')) { try { hljs.highlightElement(c); } catch (e) {} } });
     const nodes = el.querySelectorAll('.mermaid');
     if (nodes.length) renderMermaid(nodes);
+    attachCodeCopy(el);
+    attachMessageCopy(el);
   };
   const addAssistant = (text) => { const el = clone('assistant'); renderMarkdownInto(el, text); end.before(el); stick(); };
+
+  // ── Copy affordances (Claude Code / Codex style) ──
+  // Clipboard API is not available inside the webview; fall back to a
+  // hidden-textarea execCommand copy, which works under the nonce CSP.
+  const copyText = (text) => {
+    const ta = document.createElement('textarea');
+    ta.value = text; ta.style.position = 'fixed'; ta.style.opacity = '0';
+    document.body.appendChild(ta); ta.select();
+    let ok = false;
+    try { ok = document.execCommand('copy'); } catch (e) { ok = false; }
+    ta.remove();
+    return ok;
+  };
+  const flash = (btn) => {
+    btn.classList.add('ok');
+    const use = btn.querySelector('use');
+    if (use) { use.setAttribute('href', '#i-check'); setTimeout(() => use.setAttribute('href', '#i-copy'), 1200); }
+    setTimeout(() => btn.classList.remove('ok'), 1200);
+  };
+  const makeCopyBtn = (cls, title, getText) => {
+    const b = document.createElement('button');
+    b.className = cls; b.title = title; b.type = 'button';
+    b.innerHTML = '<svg aria-hidden="true"><use href="#i-copy"/></svg>';
+    b.addEventListener('click', (e) => { e.preventDefault(); e.stopPropagation(); if (copyText(getText())) flash(b); });
+    return b;
+  };
+  // Wrap every rendered code block in .codeblock and attach its copy button.
+  // The stored raw text survives later re-renders (streaming finalize).
+  const attachCodeCopy = (root) => {
+    root.querySelectorAll('pre').forEach((pre) => {
+      if (pre.closest('.codeblock') || pre.classList.contains('mermaid')) return;
+      const wrap = document.createElement('div'); wrap.className = 'codeblock';
+      pre.replaceWith(wrap); wrap.append(pre);
+      wrap.append(makeCopyBtn('copy-code', 'Copy code', () => {
+        const c = wrap.dataset.raw;
+        return c != null ? c : (pre.querySelector('code')?.textContent ?? pre.textContent ?? '');
+      }));
+    });
+  };
+  const attachMessageCopy = (msgEl) => {
+    if (msgEl.nextElementSibling?.classList.contains('msg-actions')) return;
+    const bar = document.createElement('div'); bar.className = 'msg-actions';
+    bar.append(makeCopyBtn('copy-msg', 'Copy message', () => msgEl.dataset.raw ?? msgEl.textContent ?? ''));
+    msgEl.insertAdjacentElement('afterend', bar);
+  };
 
   // Live streaming (typewriter): append raw text into the active bubble as chunks
   // arrive, then render it as markdown once the block ends (a tool/thinking/result).
@@ -1100,66 +1623,196 @@ function getHtml(webview: vscode.Webview, a: Assets, cspNonce: string): string {
     stick();
   };
 
-  const tools = {};
+  const tools = Object.create(null);
+  const jobOutputs = new Map();
+  const pendingPlans = new Map(), agents = new Map();
+  const planToggle = $('plan-toggle'), agentsToggle = $('agents-toggle');
+  const planPanel = $('plan-panel'), agentsPanel = $('agents-panel');
+  const planItems = $('plan-items'), agentBranches = $('agent-branches');
+  const setActivity = (toggle, panel, open) => {
+    const hadFocus = panel.contains(document.activeElement);
+    panel.hidden = !open;
+    toggle.setAttribute('aria-expanded', String(open));
+    if (!open && hadFocus) toggle.focus();
+  };
+  for (const [toggle, panel, otherToggle, otherPanel] of [
+    [planToggle, planPanel, agentsToggle, agentsPanel],
+    [agentsToggle, agentsPanel, planToggle, planPanel],
+  ]) {
+    toggle.addEventListener('click', () => {
+      const open = panel.hidden;
+      if (open) setActivity(otherToggle, otherPanel, false);
+      setActivity(toggle, panel, open);
+      if (open) panel.focus();
+      stick();
+    });
+    panel.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') { setActivity(toggle, panel, false); stick(); }
+    });
+  }
+  const renderPlan = (items, show) => {
+    const first = planToggle.hidden;
+    planItems.replaceChildren();
+    if (!items.length) setActivity(planToggle, planPanel, false);
+    planToggle.hidden = !items.length;
+    let done = 0;
+    for (const item of items) {
+      const st = item.status;
+      const row = document.createElement('li'); row.className = 'todo-item ' + st;
+      const mark = document.createElement('span'); mark.className = 'tmark'; mark.setAttribute('aria-hidden', 'true');
+      mark.textContent = st === 'completed' ? '✓' : st === 'in_progress' ? '◐' : '○';
+      if (st === 'completed') done++;
+      const label = document.createElement('span');
+      const status = document.createElement('span'); status.className = 'activity-status';
+      status.textContent = st === 'completed' ? 'Completed' : st === 'in_progress' ? 'In progress' : 'Pending';
+      label.append(document.createTextNode(item.content + ' · '), status);
+      row.append(mark, label); planItems.append(row);
+    }
+    $('plan-count').textContent = 'Plan ' + done + '/' + items.length;
+    if (first && show && items.length && agentsPanel.hidden) setActivity(planToggle, planPanel, true);
+    stick();
+  };
+  const syncAgents = () => {
+    const active = [...agents.values()].filter((agent) => agent.status === 'running').length;
+    const count = $('agent-count');
+    const text = active ? active + ' active' : agents.size + ' total';
+    if (count.textContent !== 'Agents · ' + text) count.textContent = 'Agents · ' + text;
+    agentsToggle.hidden = !agents.size;
+  };
+  const addAgent = (m) => {
+    const row = document.createElement('li');
+    const details = document.createElement('details'), summary = document.createElement('summary');
+    const state = document.createElement('span'); state.className = 'activity-status agent-state running';
+    state.textContent = m.replay ? 'Interrupted' : 'Running';
+    if (m.replay) state.classList.remove('running');
+    summary.append(document.createTextNode(String(m.input?.description || 'Subagent')), state);
+    const detail = document.createElement('div'); detail.className = 'agent-detail';
+    const steps = document.createElement('div');
+    const output = document.createElement('pre'); output.hidden = true;
+    detail.append(steps, output);
+    details.append(summary, detail); row.append(details); agentBranches.prepend(row);
+    agents.set(m.id, { state, steps, output, pending: new Map(), status: m.replay ? 'interrupted' : 'running', ts: Date.parse(m.ts || '') });
+    syncAgents();
+  };
+  const finishAgent = (agent, status, m) => {
+    agent.status = status;
+    agent.state.className = 'activity-status agent-state ' + status;
+    const elapsed = (Date.parse(m?.ts || '') - agent.ts) / 1000;
+    const label = status === 'failed' ? 'Failed' : status === 'completed' ? 'Completed' : 'Interrupted';
+    agent.state.textContent = label + (elapsed >= 0 ? ' · ' + elapsed.toFixed(1) + 's' : '');
+    for (const step of agent.pending.values()) step.textContent = '–';
+    agent.pending.clear();
+    if (m?.content) { agent.output.textContent = m.content; agent.output.hidden = false; }
+    syncAgents();
+  };
+  const addJob = (m) => {
+    const event = document.createElement('details');
+    event.className = 'job-output' + (m.exit !== '0' && m.exit !== '?' ? ' failed' : '');
+    const summary = document.createElement('summary');
+    summary.className = 't-line job-summary';
+    const label = document.createElement('span'); label.className = 't-lbl'; label.textContent = 'OUT';
+    const status = document.createElement('span');
+    status.textContent = 'Background job #' + m.id + ' finished · exit ' + m.exit + ' · ' + m.duration;
+    summary.append(label, status);
+    const detail = document.createElement('pre'); detail.textContent = m.detail;
+    event.append(summary, detail);
+    const output = jobOutputs.get(m.log);
+    if (output) {
+      event.classList.add('t-outline');
+      event.addEventListener('click', (e) => e.stopPropagation());
+      output.replaceWith(event);
+      jobOutputs.set(m.log, event);
+    } else {
+      event.classList.add('row', 't-io');
+      end.before(event);
+    }
+    stick();
+  };
+  const closeTurnActivity = () => {
+    pendingPlans.clear();
+    for (const agent of agents.values()) {
+      if (agent.status === 'running') finishAgent(agent, 'interrupted');
+    }
+  };
   const sumInput = (input) => {
     if (input == null) return '';
     if (typeof input !== 'object') return String(input);
     if (input.path) return input.path + (input.limit ? ' :' + input.limit : '');
     if (input.command) return input.command;
+    if (input.description && input.prompt) return input.description;
     if (input.pattern) return input.pattern;
     const s = JSON.stringify(input); return s.length > 140 ? s.slice(0, 140) + '…' : s;
   };
   const fillOut = (box, m) => {
-    // Todo boxes already show the checklist as their body — only update timing.
-    if (box._todo) {
-      if (box._ts && m.ts) { const d = (Date.parse(m.ts) - box._ts) / 1000; if (d >= 0) box.querySelector('.t-meta').textContent = hhmm(m.ts) + ' · ' + d.toFixed(1) + 's'; }
-      stick(); return;
-    }
     const out = box.querySelector('.t-out'); out.innerHTML = '';
     box.classList.toggle('err', !!m.isError);
     const text = String(m.content == null ? '' : m.content);
-    const lines = text.split('\\n');
-    const body = document.createElement('div'); body.className = 't-outbody';
-    if (lines.length > 8) {
-      body.textContent = lines.slice(0, 8).join('\\n');
-      const more = document.createElement('button'); more.className = 't-expand';
-      more.textContent = '+' + (lines.length - 8) + ' more lines';
-      more.addEventListener('click', () => { body.textContent = text; more.remove(); });
-      out.append(body, more);
-    } else { body.textContent = text; out.append(body); }
+    // Full output behind a click: while clipped the row shows one ellipsized
+    // line; the raw text rides in the title tooltip. (Replaces the old
+    // 8-lines + "+N more lines" button, which cost far more vertical space.)
+    out.textContent = text;
+    out.title = text;
     if (box._ts && m.ts) { const d = (Date.parse(m.ts) - box._ts) / 1000; if (d >= 0) box.querySelector('.t-meta').textContent = hhmm(m.ts) + ' · ' + d.toFixed(1) + 's'; }
     stick();
   };
   const addTool = (m) => {
+    if (m.name === 'agent') { addAgent(m); return; }
+    if (m.name === 'todo') { pendingPlans.set(m.id, m.input?.todos); return; }
     const box = clone('tool');
     box.querySelector('.t-name').textContent = m.name;
     box.querySelector('.t-meta').textContent = hhmm(m.ts);
-    // The todo tool renders as a live checklist instead of a raw IN row.
-    const items = m.name === 'todo' && Array.isArray(m.input && m.input.todos) ? m.input.todos : null;
-    if (items) {
-      box._todo = true;
-      const inEl = box.querySelector('.t-in'); inEl.textContent = '';
-      const list = document.createElement('div'); list.className = 'todo-list';
-      for (const t of items) {
-        const st = t.status === 'completed' || t.status === 'in_progress' ? t.status : 'pending';
-        const row = document.createElement('div'); row.className = 'todo-item ' + st;
-        const mark = document.createElement('span'); mark.className = 'tmark';
-        mark.textContent = st === 'completed' ? '✔' : st === 'in_progress' ? '❯' : '☐';
-        row.append(mark, document.createTextNode(String(t.content == null ? '' : t.content)));
-        list.append(row);
-      }
-      inEl.append(list);
-    } else {
-      box.querySelector('.t-in').textContent = sumInput(m.input);
-    }
+    const inEl = box.querySelector('.t-in');
+    const inputText = sumInput(m.input);
+    inEl.textContent = inputText;
+    inEl.title = inputText;
+    // Click anywhere on the box toggles the clipped/expanded view. Tool-name
+    // selection stays safe: the head has no interactive children.
+    box.addEventListener('click', () => { box.classList.toggle('expanded'); stick(); });
     box._ts = Date.parse(m.ts || '');
     end.before(box);
     if (m.id) tools[m.id] = box;
     stick();
   };
+  // Child tool IDs are scoped to their own agent.
+  const addSubstep = (m) => {
+    const agent = agents.get(m.parent), ev = m.ev || {};
+    if (!agent) return;
+    if (ev.type === 'tool_end') {
+      const mark = agent.pending.get(ev.id);
+      if (mark) {
+        mark.textContent = ev.is_error ? '✗' : '✓';
+        mark.parentElement.classList.add(ev.is_error ? 'err' : 'ok');
+        if (ev.is_error) mark.parentElement.title = String(ev.content || '');
+        agent.pending.delete(ev.id);
+      }
+      return;
+    }
+    const row = document.createElement('div'); row.className = 't-step';
+    const mark = document.createElement('span'); mark.className = 'smark';
+    let text;
+    if (ev.type === 'tool_start') { mark.textContent = '↳'; text = ev.name + ' ' + sumInput(ev.input); agent.pending.set(ev.id, mark); }
+    else if (ev.type === 'error') { row.classList.add('err'); mark.textContent = '✗'; text = String(ev.text || ''); }
+    else { mark.textContent = '·'; text = String(ev.text || ''); }
+    row.append(mark, document.createTextNode(text)); row.title = text;
+    agent.steps.append(row);
+  };
   const addResult = (m) => {
+    const agent = agents.get(m.id);
+    if (agent) { finishAgent(agent, m.isError ? 'failed' : 'completed', m); return; }
+    if (pendingPlans.has(m.id)) {
+      const items = pendingPlans.get(m.id); pendingPlans.delete(m.id);
+      if (m.isError) add('err', 'Plan update failed · ' + (m.content || 'Unknown error'));
+      else if (Array.isArray(items)) renderPlan(items.filter((item) =>
+        typeof item?.content === 'string' && ['pending', 'in_progress', 'completed'].includes(item.status)
+      ).slice(0, 50), !m.replay);
+      return;
+    }
     const box = (m.id && tools[m.id]) || null;
-    if (box) { fillOut(box, m); return; }
+    if (box) {
+      fillOut(box, m);
+      if (m.jobLog && box.querySelector('.t-name').textContent === 'bash') jobOutputs.set(m.jobLog, box.querySelector('.t-outline'));
+      return;
+    }
     const b = clone('tool');
     b.querySelector('.t-name').textContent = 'result';
     b.querySelector('.t-inline').remove();
@@ -1168,15 +1821,60 @@ function getHtml(webview: vscode.Webview, a: Assets, cspNonce: string): string {
   };
 
   const grow = () => { inp.style.height = 'auto'; inp.style.height = Math.min(inp.scrollHeight, 140) + 'px'; };
-  const submit = (raw) => {
+  // Mid-run input. Steers go to the running agent (unacked until a 'steered'
+  // event says they landed); the queue holds one message for after the run.
+  let unacked = [], queued = null, stopped = false, nextAsk = null;
+  const qBox = $('queued'), qText = $('q-text');
+  const setQueued = (t) => { queued = t; qText.textContent = t || ''; qText.title = t || ''; qBox.hidden = !t; };
+  $('q-drop').addEventListener('click', () => setQueued(null));
+  const runStat = () => { stat.textContent = unacked.length ? 'steering ×' + unacked.length + ' · lands after the current step' : 'running…'; };
+  const takeDraft = () => { const t = inp.value.trim(); inp.value = ''; grow(); return t; };
+  const steer = (interrupt) => {
+    const text = takeDraft();
+    if (!text) return;
+    unacked.push(text); runStat();
+    vscode.postMessage({ type: 'steer', text, interrupt });
+  };
+  // Send button: arrow when idle; mid-run an X that interrupts — with a draft
+  // the draft is the correction, with an empty input it stops the run.
+  const onSend = () => {
+    if (!busy.checked) return submit();
+    if (inp.value.trim()) return steer(true);
+    stopped = true; vscode.postMessage({ type: 'stop' });
+  };
+  // Run ended: undelivered steers + the queue either become the next message
+  // or, after a stop, go back into the input for review.
+  const afterRun = (ok) => {
+    const left = unacked.concat(queued ? [queued] : []).join('\\n\\n');
+    unacked = []; setQueued(null);
+    const wasStopped = stopped; stopped = false;
+    if (!left) return;
+    if (ok && !wasStopped) { nextAsk = left; return; } // sent on 'idle'
+
+    inp.value = left + (inp.value ? '\\n\\n' + inp.value : ''); grow();
+  };
+  const submit = (raw, wakes = []) => {
     const text = (raw != null ? raw : inp.value).trim();
-    if (!text || busy.checked) return;
-    autoScroll = true;
-    add('user', text);
-    if (titleEl.textContent === 'New chat') setTitle(text.slice(0, 60));
-    inp.value = ''; grow(); clearPills();
+    const prompt = [text, ...wakes].filter(Boolean).join('\\n\\n');
+    if (!prompt || busy.checked) return;
+    if (text) {
+      autoScroll = true;
+      add('user', text);
+      if (titleEl.textContent === 'New chat') setTitle(text.slice(0, 60));
+      inp.value = ''; grow(); clearPills();
+    }
     busy.checked = true; stat.textContent = 'running…';
-    vscode.postMessage({ type: 'ask', text });
+    vscode.postMessage({ type: 'ask', text: prompt, automatic: !text });
+  };
+
+  // Next turn after a run: the user's queued text first, then any job wake-ups,
+  // joined into one message. The unsent draft in the input is preserved.
+  const flushNext = (wakes) => {
+    const t = nextAsk || '';
+    nextAsk = null;
+    const draft = inp.value;
+    submit(t, wakes);
+    inp.value = draft; grow();
   };
 
   // ── Slash commands (/) and file mentions (@) ──
@@ -1297,15 +1995,28 @@ function getHtml(webview: vscode.Webview, a: Assets, cspNonce: string): string {
       if (e.key === 'Enter' || e.key === 'Tab') { e.preventDefault(); return accept(sgSel); }
       if (e.key === 'Escape') { e.preventDefault(); return hideSg(); }
     }
-    if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); submit(); }
+    if (e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault();
+      if (!busy.checked) return submit();
+      if (e.altKey) { if (!queued) setQueued(takeDraft()); return; }
+      return steer(false);
+    }
   });
-  send.addEventListener('click', () => submit());
+  send.addEventListener('click', onSend);
   document.querySelectorAll('.chip').forEach((c) => c.addEventListener('click', () => submit(c.dataset.p)));
 
   // ── Top bar + history ──
   const titleEl = $('title'), histOverlay = $('history'), histList = $('hist-list');
   const setTitle = (t) => { titleEl.textContent = t || 'New chat'; };
-  const clearChat = () => { log.querySelectorAll('.row').forEach((n) => n.remove()); for (const k in tools) delete tools[k]; };
+  const clearChat = () => {
+    log.querySelectorAll('.row, .msg-actions').forEach((n) => n.remove());
+    for (const k in tools) delete tools[k];
+    jobOutputs.clear();
+    renderPlan([], false);
+    pendingPlans.clear(); agents.clear(); agentBranches.replaceChildren();
+    setActivity(agentsToggle, agentsPanel, false); syncAgents();
+    nextAsk = null;
+  };
   const rel = (ts) => {
     const s = Math.max(0, (Date.now() - ts) / 1000);
     if (s < 60) return 'just now';
@@ -1316,10 +2027,12 @@ function getHtml(webview: vscode.Webview, a: Assets, cspNonce: string): string {
   };
   const renderRow = (m) => {
     if (m.type === 'user') add('user', m.text);
+    else if (m.type === 'job') addJob(m);
     else if (m.type === 'assistant') addAssistant(m.text);
     else if (m.type === 'thinking') { if (m.text) add('thinking', m.text); }
-    else if (m.type === 'tool') addTool(m);
-    else if (m.type === 'toolresult') addResult(m);
+    else if (m.type === 'tool') addTool({ ...m, replay: true });
+    else if (m.type === 'toolresult') addResult({ ...m, replay: true });
+    else if (m.type === 'substep') addSubstep(m);
   };
   $('btn-history').addEventListener('click', () => { vscode.postMessage({ type: 'history' }); histOverlay.hidden = false; });
   $('hist-close').addEventListener('click', () => { histOverlay.hidden = true; });
@@ -1333,8 +2046,9 @@ function getHtml(webview: vscode.Webview, a: Assets, cspNonce: string): string {
   $('set-close').addEventListener('click', () => { settingsPanel.hidden = true; });
   $('open-vs-settings').addEventListener('click', () => vscode.postMessage({ type: 'settings' }));
   $('btn-signin').addEventListener('click', () => vscode.postMessage({ type: 'signIn' }));
-  // Model chip doubles as the thinking dial: click → level picker (host command).
-  $('model').addEventListener('click', () => vscode.postMessage({ type: 'setThinking' }));
+  $('model').addEventListener('click', () => vscode.postMessage({ type: 'setModel' }));
+  $('thinking-level').addEventListener('click', () => vscode.postMessage({ type: 'setThinking' }));
+  $('perm-mode').addEventListener('click', () => vscode.postMessage({ type: 'setPermMode' }));
   const renderConfig = (skillsList, mcp) => {
     const build = (host, items, kind, emptyMsg) => {
       host.innerHTML = '';
@@ -1377,39 +2091,88 @@ function getHtml(webview: vscode.Webview, a: Assets, cspNonce: string): string {
   function showPrompt(id, p) {
     document.querySelectorAll('.prompt-back').forEach((n) => n.remove());
     const isPerm = p.kind && p.kind.type === 'permission';
+    const round = p.kind && p.kind.type === 'question_round' ? (p.questions || []) : null;
+    const glob = (p.kind && p.kind.suggested_glob) || '';
     const back = document.createElement('div'); back.className = 'prompt-back';
     const box = document.createElement('div'); box.className = 'prompt-box' + (isPerm ? ' perm' : '');
-    const h = document.createElement('div'); h.className = 'prompt-title';
-    h.textContent = p.title || (isPerm ? 'Permission required' : 'Question');
-    box.append(h);
-    if (p.detail) { const d = document.createElement('pre'); d.className = 'prompt-detail'; d.textContent = p.detail; box.append(d); }
-    const answer = (index, text) => { vscode.postMessage({ type: 'promptReply', id, index, text }); back.remove(); };
-    (p.options || []).forEach((opt, i) => {
-      const b = document.createElement('button'); b.className = 'prompt-opt'; b.textContent = opt;
-      if (isPerm && i === 1) {
-        // "Allow always": editable glob persisted to permissions.allow.
-        const row = document.createElement('div'); row.className = 'prompt-row';
-        const inp = document.createElement('input'); inp.className = 'prompt-in';
-        inp.value = (p.kind && p.kind.suggested_glob) || '';
-        b.addEventListener('click', () => answer(i, inp.value.trim() || null));
-        row.append(b, inp); box.append(row);
-      } else {
-        b.addEventListener('click', () => answer(i, null));
-        box.append(b);
-      }
-    });
-    if (p.allow_free_text) {
-      const row = document.createElement('div'); row.className = 'prompt-row';
-      const inp = document.createElement('input'); inp.className = 'prompt-in';
-      inp.placeholder = isPerm ? 'Deny & tell the agent what to do…' : 'Other…';
-      const b = document.createElement('button'); b.className = 'prompt-opt'; b.textContent = isPerm ? 'Deny + feedback' : 'Other';
-      const go = () => answer(null, inp.value.trim() || null);
-      b.addEventListener('click', go);
-      inp.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') { ev.preventDefault(); go(); } });
-      row.append(inp, b); box.append(row);
-    }
+    box.tabIndex = -1;
     back.append(box); document.body.append(back);
-    const first = box.querySelector('.prompt-opt'); if (first) first.focus();
+    const answers = [];
+    const send = (msg) => { vscode.postMessage(Object.assign({ type: 'promptReply', id }, msg)); back.remove(); };
+    const el = (tag, cls, text) => { const n = document.createElement(tag); if (cls) n.className = cls; if (text != null) n.textContent = text; return n; };
+    // ask_user options arrive as "label — description"; permission rows get
+    // theirs from what the agent does with each answer.
+    const split = (opt, i) => {
+      if (isPerm) return [opt, ['run this call; ask again next time', 'save this rule to the project config', 'block it; the model must find another way'][i] || ''];
+      const k = opt.indexOf(' — ');
+      return k < 0 ? [opt, ''] : [opt.slice(0, k), opt.slice(k + 3)];
+    };
+    const render = (qi) => {
+      const q = round ? round[qi] : p;
+      if (!q) return;
+      box.innerHTML = '';
+      const head = el('div', 'prompt-head');
+      head.append(el('span', 'prompt-badge', isPerm ? '⚠ Permission' : round ? 'Question ' + (qi + 1) + '/' + round.length : 'Question'));
+      box.append(head, el('div', 'prompt-title', q.title || (isPerm ? 'Permission required' : 'Question')));
+      if (q.detail) box.append(el(isPerm ? 'pre' : 'div', isPerm ? 'prompt-detail' : 'prompt-sub', q.detail));
+      const answer = (index, text) => {
+        if (!round) return send({ index, text });
+        answers[qi] = { index, text };
+        if (qi + 1 < round.length) render(qi + 1); else send({ answers });
+      };
+      const cards = [];
+      const list = el('div', 'prompt-cards');
+      (q.options || []).forEach((opt, i) => {
+        const [label, desc] = split(opt, i);
+        const card = el('div', 'pcard'); card.tabIndex = 0; card.setAttribute('role', 'button');
+        const main = el('div', 'pcard-main');
+        main.append(el('span', 'pcard-label', label));
+        if (desc) main.append(el('span', 'pcard-desc', desc));
+        let inp = null;
+        if (isPerm && i === 1) {
+          // "Allow always": the rule is editable before it is saved.
+          inp = el('input', 'prompt-in pcard-glob'); inp.value = glob; inp.spellcheck = false;
+          inp.title = 'Rule saved to the project allow list';
+          inp.addEventListener('click', (ev) => ev.stopPropagation());
+          inp.addEventListener('keydown', (ev) => { ev.stopPropagation(); if (ev.key === 'Enter') { ev.preventDefault(); go(); } });
+          main.append(inp);
+        }
+        const go = () => answer(i, inp ? (inp.value.trim() || null) : null);
+        card.append(el('span', 'pcard-num', String(i + 1)), main);
+        card.addEventListener('click', go);
+        card.addEventListener('keydown', (ev) => { if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); go(); } });
+        cards.push(card); list.append(card);
+      });
+      box.append(list);
+      let other = null;
+      if (q.allow_free_text) {
+        const row = el('div', 'prompt-other');
+        other = el('input', 'prompt-in');
+        other.placeholder = isPerm ? 'Deny and tell the agent what to do instead…' : 'Other…';
+        const b = el('button', 'prompt-btn', isPerm ? 'Deny' : 'Other');
+        const go = () => { const t = other.value.trim(); if (t || isPerm) answer(null, t || null); else other.focus(); };
+        b.addEventListener('click', go);
+        other.addEventListener('keydown', (ev) => { ev.stopPropagation(); if (ev.key === 'Enter') { ev.preventDefault(); go(); } else if (ev.key === 'Escape') box.focus(); });
+        row.append(other, b); box.append(row);
+      }
+      const n = Math.min(cards.length, 9);
+      box.append(el('div', 'prompt-hint', (n ? '1-' + n + ' pick · ↑↓ move · ' : '') + 'Enter confirm · Esc ' + (isPerm ? 'deny' : 'cancel')));
+      box.onkeydown = (ev) => {
+        if (ev.target instanceof HTMLInputElement) return;
+        const at = cards.indexOf(document.activeElement);
+        if (/^[1-9]$/.test(ev.key) && Number(ev.key) <= cards.length) { ev.preventDefault(); cards[Number(ev.key) - 1].click(); }
+        else if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp') {
+          ev.preventDefault();
+          const step = ev.key === 'ArrowDown' ? 1 : -1;
+          const next = at < 0 ? 0 : at + step;
+          if (next >= cards.length && other) other.focus();
+          else if (cards.length) cards[(next + cards.length) % cards.length].focus();
+        }
+        else if (ev.key === 'Escape') { ev.preventDefault(); send({ index: null, text: null }); }
+      };
+      (cards[0] || other || box).focus();
+    };
+    render(0);
   }
 
   addEventListener('message', (e) => {
@@ -1421,13 +2184,27 @@ function getHtml(webview: vscode.Webview, a: Assets, cspNonce: string): string {
     else if (m.type === 'thinking') { if (m.text) add('thinking', m.text); }
     else if (m.type === 'tool') { finalizeStream(); addTool(m); }
     else if (m.type === 'toolresult') addResult(m);
+    else if (m.type === 'substep') addSubstep(m);
     else if (m.type === 'prompt') { finalizeStream(); showPrompt(m.id, m.prompt || {}); }
-    else if (m.type === 'error') { finalizeStream(); add('err', m.text); busy.checked = false; stat.textContent = ''; }
+    else if (m.type === 'error') { finalizeStream(); add('err', m.text); stat.textContent = ''; afterRun(false); }
+    else if (m.type === 'attachError') add('err', m.text);
+    else if (m.type === 'steered') {
+      finalizeStream();
+      unacked = []; // one delivery drains the agent's whole inbox
+      add('notice', m.interrupted ? '⏹ interrupted · ↳ steer' : '↳ steer', 'steer');
+      add('user', m.text); runStat();
+    }
+    else if (m.type === 'idle') { busy.checked = false; closeTurnActivity(); flushNext(m.wakes || []); }
+    else if (m.type === 'job') addJob(m);
+    else if (m.type === 'cancelled') { finalizeStream(); add('notice', '↩ stopped', 'steer'); }
+    else if (m.type === 'notice') add('notice', m.text);
     else if (m.type === 'attached') addPill(m.label);
     else if (m.type === 'status') { setQuota(m.quota); }
+    else if (m.type === 'permMode') { const el = $('perm-mode'); el.textContent = m.mode; el.className = 'model-action ' + m.mode; }
     else if (m.type === 'meta') {
       if (m.provider) providerEl.textContent = m.provider;
-      if (m.model) modelEl.textContent = m.model + ' (' + (m.thinking || 'off') + ')';
+      if (m.model) modelEl.textContent = m.model;
+      $('thinking-level').textContent = '(' + (m.thinking || 'off') + ')';
       updateAccount();
     }
     else if (m.type === 'files') { files = m.list || []; refreshSg(); }
@@ -1438,9 +2215,21 @@ function getHtml(webview: vscode.Webview, a: Assets, cspNonce: string): string {
       if (!m.list.length) { const e = document.createElement('div'); e.className = 'hist-empty'; e.textContent = 'No previous chats in this project.'; histList.append(e); }
       for (const s of m.list) {
         const it = document.createElement('div'); it.className = 'hist-item';
-        const t = document.createElement('span'); t.className = 'hist-title'; t.textContent = s.title;
-        const tm = document.createElement('span'); tm.className = 'hist-time'; tm.textContent = rel(s.ts);
-        it.append(t, tm);
+        it.title = (s.hasMessageTime ? 'Last message: ' : 'File updated (message time unavailable): ') + new Date(s.ts).toLocaleString() + '\\nSession: ' + s.id;
+        const content = document.createElement('div'); content.className = 'hist-content';
+        const t = document.createElement('div'); t.className = 'hist-title'; t.textContent = s.title;
+        const metrics = document.createElement('div'); metrics.className = 'hist-metrics';
+        const minutes = s.durationMs == null ? null : Math.floor(s.durationMs / 60000);
+        const duration = minutes == null ? '—' : minutes < 1 ? '<1m' : minutes < 60 ? minutes + 'm' : Math.floor(minutes / 60) + 'h ' + (minutes % 60) + 'm';
+        const tokens = s.inputTokens == null ? 'tokens —' : s.outputTokens == null ? fmt(s.inputTokens) + ' input tokens' : fmt(s.inputTokens + s.outputTokens) + ' tokens';
+        metrics.textContent = s.turns + (s.turns === 1 ? ' turn' : ' turns') + ' · ' + duration + ' · ' + tokens;
+        metrics.title = 'Turns are user requests. Duration is elapsed time between the first and last recorded messages, including pauses. Token totals include input and output when both are available.';
+        content.append(t, metrics);
+        const tm = document.createElement('span'); tm.className = 'hist-time'; const dt = new Date(s.ts); tm.textContent = rel(s.ts) + ' (' + String(dt.getHours()).padStart(2, '0') + ':' + String(dt.getMinutes()).padStart(2, '0') + ')';
+        const del = document.createElement('button'); del.className = 'hist-delete'; del.type = 'button'; del.title = 'Delete chat'; del.setAttribute('aria-label', 'Delete chat: ' + s.title);
+        del.innerHTML = '<svg aria-hidden="true"><use href="#i-trash"/></svg>';
+        del.addEventListener('click', (e) => { e.stopPropagation(); vscode.postMessage({ type: 'deleteSession', id: s.id }); });
+        it.append(content, tm, del);
         it.addEventListener('click', () => vscode.postMessage({ type: 'open', id: s.id }));
         histList.append(it);
       }
@@ -1448,6 +2237,7 @@ function getHtml(webview: vscode.Webview, a: Assets, cspNonce: string): string {
     else if (m.type === 'load') {
       clearChat(); setTitle(m.title);
       for (const ev of m.events) renderRow(ev);
+      closeTurnActivity();
       histOverlay.hidden = true; busy.checked = false; stat.textContent = '';
     }
     else if (m.type === 'done') {
@@ -1456,7 +2246,7 @@ function getHtml(webview: vscode.Webview, a: Assets, cspNonce: string): string {
       stat.textContent = u ? (fmt(u.input_tokens) + ' in · ' + fmt(u.output_tokens) + ' out · ' + u.tool_calls + ' tools') : '';
       if (m.ctxPct != null) setCtx(m.ctxPct);
       setQuota(m.quota);
-      busy.checked = false;
+      afterRun(true);
     } else if (m.type === 'cleared') {
       streamEl = null; streamBuf = ''; streamKind = null;
       clearChat(); setTitle('New chat'); histOverlay.hidden = true;

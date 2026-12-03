@@ -542,7 +542,6 @@ impl LlmClient for OpenAiClient {
                         Err(e) => Err(OpenAIError::Reqwest(e)),
                     },
                     _ = cancel.cancelled() => {
-                        events.send(AgentEvent::Cancelled).await.ok();
                         return Ok(TurnResult {
                             assistant_message: Message::assistant(String::new()),
                             state: AgentState::Done,
@@ -578,7 +577,6 @@ impl LlmClient for OpenAiClient {
                         select! {
                             _ = tokio::time::sleep(std::time::Duration::from_secs(secs)) => {}
                             _ = cancel.cancelled() => {
-                                events.send(AgentEvent::Cancelled).await.ok();
                                 return Ok(TurnResult {
                                     assistant_message: Message::assistant(String::new()),
                                     state: AgentState::Done,
@@ -653,7 +651,6 @@ impl LlmClient for OpenAiClient {
                     }
                 }
                 _ = cancel.cancelled() => {
-                    events.send(AgentEvent::Cancelled).await.ok();
                     let text = text_parts.join("");
                     return Ok(TurnResult {
                         assistant_message: Message::assistant(text),

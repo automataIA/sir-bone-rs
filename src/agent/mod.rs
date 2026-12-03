@@ -20,11 +20,14 @@ mod jev;
 mod mask;
 mod policy;
 mod state;
+mod steer;
+pub mod subagent;
 mod tokens;
 
 pub use compact::compact;
 pub use grounding::{facts, facts_block, prompt_context};
 pub use state::{approved_plan_note, localize, run};
+pub use steer::Steering;
 pub use tokens::estimate_context_tokens;
 
 #[cfg(test)]
@@ -242,6 +245,10 @@ pub struct AgentContext {
     /// compaction (which invalidates the message index it is keyed to). Local
     /// endpoints that report no usage simply never set it and keep the estimate.
     pub last_request: Option<RequestAnchor>,
+
+    /// Messages the user types while the run is in flight (see [`Steering`]).
+    /// Default = an inbox nobody writes to, i.e. no steering.
+    pub steering: Steering,
 }
 
 /// A measured request size plus the transcript length it was measured at.
@@ -361,7 +368,152 @@ mod tests {
             stream_rules: Default::default(),
             compacted_files: Vec::new(),
             last_request: None,
+            steering: Default::default(),
         }
+    }
+
+    /// A user typing mid-run: the client fires `steer` while its turn `at` is
+    /// streaming and records every transcript it is sent.
+    struct SteerClient {
+        turns: Vec<TurnResult>,
+        idx: AtomicUsize,
+        steering: Steering,
+        at: usize,
+        interrupt: bool,
+        seen: std::sync::Mutex<Vec<Vec<Message>>>,
+    }
+
+    impl SteerClient {
+        fn new(turns: Vec<TurnResult>, at: usize, interrupt: bool) -> Arc<Self> {
+            Arc::new(Self {
+                turns,
+                idx: AtomicUsize::new(0),
+                steering: Steering::default(),
+                at,
+                interrupt,
+                seen: Default::default(),
+            })
+        }
+    }
+
+    #[async_trait]
+    impl LlmClient for SteerClient {
+        async fn run_turn(
+            &self,
+            messages: &[&Message],
+            _registry: &ToolRegistry,
+            events: &EventTx,
+            cancel: &CancellationToken,
+        ) -> Result<TurnResult> {
+            let i = self.idx.fetch_add(1, Ordering::SeqCst);
+            self.seen
+                .lock()
+                .unwrap()
+                .push(messages.iter().copied().cloned().collect());
+            if i == self.at {
+                match self.interrupt {
+                    true => self.steering.interrupt("wrong file"),
+                    false => self.steering.push("wrong file"),
+                }
+                assert_eq!(cancel.is_cancelled(), self.interrupt);
+            }
+            events.send(AgentEvent::TurnEnd).await.ok();
+            self.turns
+                .get(i)
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("steer: no more turns"))
+        }
+    }
+
+    async fn run_steered(
+        client: Arc<SteerClient>,
+        tools: ToolRegistry,
+    ) -> (AgentContext, Vec<AgentEvent>) {
+        let (tx, mut rx) = mpsc::channel(256);
+        let mut ctx = make_ctx(client.clone(), tools, tx);
+        ctx.steering = client.steering.clone();
+        run(&mut ctx).await.unwrap();
+        rx.close();
+        let mut events = vec![];
+        while let Some(ev) = rx.recv().await {
+            events.push(ev);
+        }
+        (ctx, events)
+    }
+
+    fn steered(events: &[AgentEvent]) -> Vec<bool> {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                AgentEvent::Steered { text, interrupted } => {
+                    assert_eq!(text, "wrong file");
+                    Some(*interrupted)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn steer_lands_after_the_tool_batch() {
+        let mut reg = ToolRegistry::new();
+        reg.register(crate::tools::BashTool::default());
+        let client = SteerClient::new(
+            vec![
+                make_tool_turn("c1", "bash", serde_json::json!({"command": "true"})),
+                make_text_turn("fixed"),
+            ],
+            0,
+            false,
+        );
+        let (_, events) = run_steered(client.clone(), reg).await;
+        assert_eq!(steered(&events), [false]);
+        let seen = client.seen.lock().unwrap();
+        let last = seen[1].last().unwrap();
+        assert_eq!(last.role, Role::User);
+        assert_eq!(extract_text(&last.content), "wrong file");
+        // The tool result is still answered first.
+        assert!(seen[1][seen[1].len() - 2]
+            .content
+            .iter()
+            .any(|b| matches!(b, ContentBlock::ToolResult { .. })));
+    }
+
+    #[tokio::test]
+    async fn steer_on_the_final_answer_keeps_the_run_going() {
+        let client = SteerClient::new(
+            vec![make_text_turn("done"), make_text_turn("redone")],
+            0,
+            false,
+        );
+        let (ctx, events) = run_steered(client.clone(), ToolRegistry::new()).await;
+        assert_eq!(steered(&events), [false]);
+        assert_eq!(client.seen.lock().unwrap().len(), 2);
+        assert_eq!(
+            extract_text(&ctx.messages.last().unwrap().content),
+            "redone"
+        );
+    }
+
+    #[tokio::test]
+    async fn interrupt_drops_the_partial_reply_and_restarts() {
+        let client = SteerClient::new(
+            vec![make_text_turn("partial"), make_text_turn("corrected")],
+            0,
+            true,
+        );
+        let (ctx, events) = run_steered(client.clone(), ToolRegistry::new()).await;
+        assert_eq!(steered(&events), [true]);
+        assert!(
+            !events.iter().any(|e| matches!(e, AgentEvent::Cancelled)),
+            "an interrupt is not a cancel"
+        );
+        let texts: Vec<String> = ctx
+            .messages
+            .iter()
+            .map(|m| extract_text(&m.content))
+            .collect();
+        assert_eq!(texts, ["do the task", "wrong file", "corrected"]);
     }
 
     #[tokio::test]
@@ -1460,8 +1612,14 @@ mod tests {
         else {
             panic!("last block should be a tool result");
         };
-        assert!(content.starts_with("Edited tests/smoke.rs."), "rides inside the existing result");
-        assert!(content.contains("is not evidence"), "the fact should be appended");
+        assert!(
+            content.starts_with("Edited tests/smoke.rs."),
+            "rides inside the existing result"
+        );
+        assert!(
+            content.contains("is not evidence"),
+            "the fact should be appended"
+        );
     }
 
     /// The note rides inside a tool result because two consecutive user
@@ -1471,7 +1629,9 @@ mod tests {
     fn note_test_edits_noop_without_a_tool_result() {
         let mut msgs = vec![Message {
             role: crate::types::Role::Assistant,
-            content: vec![ContentBlock::Text { text: "done".into() }],
+            content: vec![ContentBlock::Text {
+                text: "done".into(),
+            }],
             injected: false,
         }];
         note_test_edits(&mut msgs);
@@ -1967,20 +2127,132 @@ mod tests {
         let ok = format!("rm -f {} && echo ran", p("scratch_test.go"));
         assert_eq!(decide(&ctx, "bash", &rm(ok)).await.0, Decision::Allow);
         // Created and removed by the same command: absent when decided.
-        let same = format!("cat > {t} <<'EOF'\nx\nEOF\ngo test; rm {t}", t = p("t_test.go"));
+        let same = format!(
+            "cat > {t} <<'EOF'\nx\nEOF\ngo test; rm {t}",
+            t = p("t_test.go")
+        );
         assert_eq!(decide(&ctx, "bash", &rm(same)).await.0, Decision::Allow);
         for c in [
             format!("mv {} {t} && rm {t}", p("solution.go"), t = p("t.go")),
             format!("rm {}/../x.go", proj.path().display()),
         ] {
-            assert_eq!(decide(&ctx, "bash", &rm(c.clone())).await.0, Decision::Ask, "{c}");
+            assert_eq!(
+                decide(&ctx, "bash", &rm(c.clone())).await.0,
+                Decision::Ask,
+                "{c}"
+            );
         }
         for c in [
             format!("rm {} {}", p("scratch_test.go"), p("solution.go")),
             format!("rm -rf {}", p("scratch_test.go")),
         ] {
-            assert_eq!(decide(&ctx, "bash", &rm(c.clone())).await.0, Decision::Ask, "{c}");
+            assert_eq!(
+                decide(&ctx, "bash", &rm(c.clone())).await.0,
+                Decision::Ask,
+                "{c}"
+            );
         }
+    }
+
+    /// Workspace mode: a write inside the project or temp dir runs, one
+    /// outside asks. Full access lifts that boundary.
+    #[cfg_attr(
+        feature = "bench_bypass",
+        ignore = "asserts the gate this feature removes"
+    )]
+    #[tokio::test]
+    async fn decide_workspace_mode_asks_for_out_of_tree_writes() {
+        use crate::tools::{UndoStore, WriteTool};
+        let (tx, _rx) = mpsc::channel(64);
+        let mut registry = ToolRegistry::new();
+        registry.register(WriteTool {
+            undo: UndoStore::default(),
+            stamps: crate::tools::ReadStamps::default(),
+        });
+        let mut ctx = make_ctx(FauxClient::new(vec![]), registry, tx);
+        let w = |path: String| serde_json::json!({ "path": path, "content": "x" });
+        let inside = std::env::temp_dir()
+            .join("sirbone_ws_probe.txt")
+            .display()
+            .to_string();
+        let outside = "/etc/sirbone_ws_probe.txt".to_string();
+        assert_eq!(
+            decide(&ctx, "write", &w(inside.clone())).await.0,
+            Decision::Allow
+        );
+        assert_eq!(
+            decide(&ctx, "write", &w(outside.clone())).await.0,
+            Decision::Ask
+        );
+        ctx.permissions.mode = permissions::PermissionMode::FullAccess;
+        assert_eq!(decide(&ctx, "write", &w(outside)).await.0, Decision::Allow);
+    }
+
+    /// Full access: `rm -rf` of what the run snapshot restores runs (and takes
+    /// the snapshot first); ignored files, nested repos and the irreversible
+    /// git commands keep asking. Workspace mode asks for every `rm -rf`.
+    #[cfg_attr(
+        feature = "bench_bypass",
+        ignore = "asserts the gate this feature removes"
+    )]
+    #[tokio::test]
+    async fn decide_full_access_allows_only_snapshot_reversible_deletes() {
+        let store = tempfile::tempdir().unwrap();
+        let proj = tempfile::tempdir().unwrap();
+        let p = |n: &str| proj.path().join(n).display().to_string();
+        std::fs::write(p(".gitignore"), "*.log\n").unwrap();
+        std::fs::create_dir_all(p("gen")).unwrap();
+        std::fs::write(p("gen/out.rs"), "x").unwrap();
+        // `build/` is in the snapshot's own excludes: never captured.
+        std::fs::create_dir_all(p("build")).unwrap();
+        std::fs::write(p("build/out.o"), "x").unwrap();
+        std::fs::write(p("trace.log"), "x").unwrap();
+        std::fs::create_dir_all(p("vendor/.git")).unwrap();
+        let (tx, _rx) = mpsc::channel(64);
+        let mut ctx = make_ctx(FauxClient::new(vec![]), ToolRegistry::new(), tx);
+        let snaps = Arc::new(crate::snapshot::Snapshots::at(
+            store.path().join("snapshots.git"),
+            proj.path().to_path_buf(),
+        ));
+        ctx.snapshots = Some(Arc::clone(&snaps));
+        // Interactive: the headless scratch-rm path must not be what allows it.
+        let (ask, _ask_rx) = mpsc::channel(1);
+        let (_reply_tx, reply) = mpsc::channel(1);
+        ctx.confirm = Some(ConfirmBridge { ask, reply });
+        let sh = |c: String| serde_json::json!({ "command": c });
+        let rm_gen = format!("rm -rf {}", p("gen"));
+        assert_eq!(
+            decide(&ctx, "bash", &sh(rm_gen.clone())).await.0,
+            Decision::Ask
+        );
+        ctx.permissions.mode = permissions::PermissionMode::FullAccess;
+        ctx.permissions.soft_deny = permissions::GIT_IRREVERSIBLE
+            .iter()
+            .map(|g| (*g).to_string())
+            .collect();
+        assert!(!snaps.has_run_snapshot());
+        assert_eq!(decide(&ctx, "bash", &sh(rm_gen)).await.0, Decision::Allow);
+        assert!(snaps.has_run_snapshot(), "snapshot taken before the delete");
+        for c in [
+            format!("rm {}", p("trace.log")),
+            format!("rm -rf {}", p("build")),
+            format!("rm -rf {}", p("vendor")),
+            format!("rm -rf {}/*", proj.path().display()),
+            "git push origin main".to_string(),
+            "git clean -fdx".to_string(),
+        ] {
+            assert_eq!(
+                decide(&ctx, "bash", &sh(c.clone())).await.0,
+                Decision::Ask,
+                "{c}"
+            );
+        }
+        assert_eq!(
+            decide(&ctx, "bash", &sh("git reset --hard HEAD".into()))
+                .await
+                .0,
+            Decision::Allow
+        );
     }
 
     #[cfg_attr(
@@ -2126,8 +2398,7 @@ mod tests {
 
     #[tokio::test]
     async fn switch_model_persists_choice() {
-        static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = crate::HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
         let home = tempfile::tempdir().unwrap();
         let cwd = tempfile::tempdir().unwrap();

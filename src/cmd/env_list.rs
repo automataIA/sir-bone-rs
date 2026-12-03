@@ -50,6 +50,11 @@ const VARS: &[(&str, &str, bool)] = &[
     // Core knobs.
     ("SIRBONE_MODEL", "Model id (same as --model)", false),
     (
+        "SIRBONE_SUBAGENT_MODEL",
+        "Model id for subagents (overrides config subagent.model; default = main model)",
+        false,
+    ),
+    (
         "SIRBONE_CONTEXT_WINDOW",
         "Context window override in tokens (else fetched per model)",
         false,
@@ -76,7 +81,7 @@ const VARS: &[(&str, &str, bool)] = &[
     ),
     (
         "SIRBONE_VISION",
-        "1 = the OpenAI-compatible endpoint reads images (same as --vision)",
+        "1/0 = the endpoint does/doesn't read images, overriding the provider+model guess (same as --vision)",
         false,
     ),
     (
@@ -126,6 +131,11 @@ const VARS: &[(&str, &str, bool)] = &[
         false,
     ),
     (
+        "SIRBONE_NO_SUBAGENTS",
+        "Disable the `agent` tool (parallel subagents)",
+        false,
+    ),
+    (
         "SIRBONE_NO_TOOLS",
         "Register no tools at all (model answers from context only)",
         false,
@@ -149,6 +159,11 @@ const VARS: &[(&str, &str, bool)] = &[
     (
         "SIRBONE_ORACLE",
         "1 = enable the configured post-Done oracle in headless/REPL runs (same as --oracle)",
+        false,
+    ),
+    (
+        "SIRBONE_PERMISSION_MODE",
+        "read-only | workspace (default) | full-access — what runs without asking (same as --permission-mode)",
         false,
     ),
     (
@@ -312,7 +327,8 @@ mod tests {
     /// (discoverability gate). Test-only vars are exempt.
     #[test]
     fn table_covers_all_sirbone_vars_in_source() {
-        // `SIRBONE_TOOL*`/`SIRBONE_IS_ERROR` are *exported to* `tusk` filters,
+        // `SIRBONE_TOOL*`/`SIRBONE_IS_ERROR` (to `tusk` filters) and
+        // `SIRBONE_NOTIFY_EVENT` (to `notify` hooks) are *exported to* hooks,
         // not read from the environment, so they belong in the hook docs rather
         // than in a table of inputs the user can set.
         let exempt = [
@@ -321,6 +337,7 @@ mod tests {
             "SIRBONE_TOOL",
             "SIRBONE_TOOL_INPUT",
             "SIRBONE_IS_ERROR",
+            "SIRBONE_NOTIFY_EVENT",
         ];
         let mut missing = Vec::new();
         let re = regex_lite();

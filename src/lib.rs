@@ -1,4 +1,10 @@
 pub mod ablate;
+
+/// Serializes tests that set or read `HOME`. Env is process-global, so one lock
+/// per test (the old pattern) excluded nothing: a reader could see another
+/// test's temp HOME mid-swap.
+#[cfg(test)]
+pub(crate) static HOME_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 pub mod acp;
 pub mod agent;
 pub mod ai;

@@ -162,14 +162,71 @@ impl Snapshots {
             .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).lines().any(|l| l == rel))
     }
 
+    /// Whether this run's snapshot exists (taken and committed successfully).
+    pub fn has_run_snapshot(&self) -> bool {
+        self.run_id.get().is_some()
+    }
+
+    /// Whether deleting `path` (recursively, if it is a directory) is undone by
+    /// a rollback to the run snapshot: it lies strictly inside the work tree,
+    /// is not or does not contain a `.git` (the shadow repo never captures
+    /// one), and nothing in it is ignored — ignored files are never
+    /// snapshotted. A path that does not exist is trivially covered. `false`
+    /// whenever that cannot be shown.
+    pub async fn covers(&self, path: &Path) -> bool {
+        use std::path::Component;
+        if path.components().any(|c| c == Component::ParentDir) {
+            return false;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(path) else {
+            return true;
+        };
+        // Judge the link itself, not its target: `rm` removes the link.
+        let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+            return false;
+        };
+        let (Ok(parent), Ok(tree)) = (parent.canonicalize(), self.work_tree.canonicalize()) else {
+            return false;
+        };
+        let full = parent.join(name);
+        let Ok(rel) = full.strip_prefix(&tree) else {
+            return false;
+        };
+        if rel.as_os_str().is_empty() || rel.components().any(|c| c.as_os_str() == ".git") {
+            return false;
+        }
+        if meta.is_dir() && full.join(".git").exists() {
+            return false;
+        }
+        if self.ensure_repo().await.is_err() {
+            return false;
+        }
+        let rel = rel.to_string_lossy();
+        self.git(&[
+            "ls-files",
+            "--others",
+            "--ignored",
+            "--exclude-standard",
+            "--",
+            &rel,
+        ])
+        .await
+        .is_ok_and(|o| o.stdout.is_empty())
+    }
+
     /// Whether `path` does not exist yet and lies inside the work tree: an
     /// `rm` of it can only remove what the same command creates first (the
     /// `cat > t.go <<EOF … && run … && rm t.go` scratch-test shape). Lexical,
     /// since the parent may not exist yet; `..` is refused outright.
     pub fn not_yet_created(&self, path: &Path) -> bool {
         std::fs::symlink_metadata(path).is_err()
-            && !path.components().any(|c| c == std::path::Component::ParentDir)
-            && self.work_tree.canonicalize().is_ok_and(|t| path.starts_with(t))
+            && !path
+                .components()
+                .any(|c| c == std::path::Component::ParentDir)
+            && self
+                .work_tree
+                .canonicalize()
+                .is_ok_and(|t| path.starts_with(t))
     }
 
     /// Commit the current work-tree state. `Ok(false)` = nothing changed.
@@ -382,7 +439,10 @@ mod tests {
         tokio::fs::write(p(".gitignore"), "*.log\n").await?;
         tokio::fs::write(p("pre.log"), "x").await?;
         let snaps = temp_snaps(proj.path(), store.path());
-        assert!(!snaps.created_this_run(&p("old.txt")).await, "no run snapshot yet");
+        assert!(
+            !snaps.created_this_run(&p("old.txt")).await,
+            "no run snapshot yet"
+        );
         assert!(snaps.take_once_id("run").await.is_some());
         tokio::fs::write(p("scratch_test.go"), "x").await?;
         tokio::fs::write(p("new.log"), "x").await?;
@@ -391,7 +451,10 @@ mod tests {
         assert!(snaps.created_this_run(&p("scratch_test.go")).await);
         assert!(snaps.created_this_run(&p("d/t.py")).await);
         assert!(!snaps.created_this_run(&p("old.txt")).await, "pre-existing");
-        assert!(!snaps.created_this_run(&p("pre.log")).await, "ignored, unknowable");
+        assert!(
+            !snaps.created_this_run(&p("pre.log")).await,
+            "ignored, unknowable"
+        );
         assert!(!snaps.created_this_run(&p("new.log")).await, "ignored");
         assert!(!snaps.created_this_run(&p("d")).await, "directory");
         assert!(!snaps.created_this_run(&p("missing.txt")).await);
@@ -432,6 +495,40 @@ mod tests {
         assert!(!entries[0].short_id.is_empty());
         assert!(entries[0].changed_files.iter().any(|f| f == "M\ta.txt"));
         assert!(entries[0].changed_files.iter().any(|f| f == "A\tb.txt"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn covers_only_what_a_rollback_restores() -> Result<()> {
+        let store = tempfile::tempdir()?;
+        let proj = tempfile::tempdir()?;
+        let p = |n: &str| proj.path().join(n);
+        tokio::fs::write(p(".gitignore"), "*.log\n").await?;
+        tokio::fs::create_dir_all(p("src")).await?;
+        tokio::fs::write(p("src/a.rs"), "x").await?;
+        tokio::fs::write(p("src/b.log"), "x").await?;
+        tokio::fs::create_dir_all(p("clean")).await?;
+        tokio::fs::write(p("clean/c.rs"), "x").await?;
+        tokio::fs::create_dir_all(p("sub/.git")).await?;
+        let snaps = temp_snaps(proj.path(), store.path());
+        assert!(snaps.covers(&p("src/a.rs")).await);
+        assert!(
+            snaps.covers(&p("clean")).await,
+            "dir with only tracked files"
+        );
+        assert!(
+            snaps.covers(&p("missing.txt")).await,
+            "absent = nothing to lose"
+        );
+        assert!(!snaps.covers(&p("src/b.log")).await, "ignored file");
+        assert!(
+            !snaps.covers(&p("src")).await,
+            "dir holding an ignored file"
+        );
+        assert!(!snaps.covers(&p("sub")).await, "nested repo");
+        assert!(!snaps.covers(&p("sub/.git")).await);
+        assert!(!snaps.covers(proj.path()).await, "the root itself");
+        assert!(!snaps.covers(&p("src/../src/a.rs")).await, "`..` refused");
         Ok(())
     }
 }

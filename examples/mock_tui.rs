@@ -26,9 +26,10 @@ use sirbone::agent::{Prompt, PromptKind};
 use sirbone::tui::{
     color_to_hex, ctx_usage_color, edit_diff_block, fmt_elapsed, fmt_tok, job_gauge, kb_combo,
     kb_single, load_boar, md_to_lines, out_preview_rows, render_prompt_dialog,
-    render_scroll_indicators, running_tool_block, thread_blank, thread_wrap, timeline_entry_lines,
-    timeline_tree_parts, tool_box_row, tool_box_top, user_box, BoarAnim, BrailleWidget, Palette,
-    PromptUi, KB_PANEL_W, PALETTES, THREAD_GUTTER, TIMELINE_W, TIMELINE_W_MAX, TIMELINE_W_MIN,
+    render_scroll_indicators, running_tool_block, subagent_rows, thread_blank, thread_wrap,
+    timeline_entry_lines, timeline_tree_parts, tool_box_row, tool_box_top, user_box, BoarAnim,
+    BrailleWidget, Palette, PromptUi, SubStep, KB_PANEL_W, PALETTES, THREAD_GUTTER, TIMELINE_W,
+    TIMELINE_W_MAX, TIMELINE_W_MIN,
 };
 use sirbone::types::AgentEvent;
 
@@ -73,6 +74,7 @@ enum MockSettingsRow {
     Oracle,
     QuotaBar,
     Thinking,
+    SubagentModel,
     Skills,
     Mcp,
 }
@@ -82,6 +84,7 @@ const MOCK_SETTINGS_ROWS: &[MockSettingsRow] = &[
     MockSettingsRow::Oracle,
     MockSettingsRow::QuotaBar,
     MockSettingsRow::Thinking,
+    MockSettingsRow::SubagentModel,
     MockSettingsRow::Skills,
     MockSettingsRow::Mcp,
 ];
@@ -152,6 +155,7 @@ fn mock_tool_input(name: &str) -> Option<&'static str> {
         "edit" => Some("crates/pi-agent/src/agent.rs"),
         "write" => Some("CHANGELOG.md"),
         "load_skill" => Some(DEMO_SKILL_NAME),
+        "agent" => Some("audit error handling in src/tools"),
         _ => None,
     }
 }
@@ -509,6 +513,24 @@ fn build_events() -> Vec<(u64, MockEv)> {
             secs: 95,
         }),
     );
+    // Auto-wake: the idle agent gets the finished job as a user turn (same text
+    // as `run::format_wake` / the VS Code extension) and reacts to it.
+    at(
+        20,
+        MockEv::User(
+            "[background job #1 finished · exit 0 · 1m35s] cargo bench --all\n\
+             Log: ~/.sirbone/jobs/4821-1.log\nLast lines:\n\
+             test result: ok. 12 benches finished in 95.2s",
+        ),
+    );
+    at(30, MockEv::Agent(AgentEvent::TurnStart));
+    at(
+        10,
+        MockEv::Agent(AgentEvent::TextChunk(
+            "Job #1 finished cleanly: all 12 benchmarks ran, no regressions.\n".into(),
+        )),
+    );
+    at(10, MockEv::Agent(AgentEvent::TurnEnd));
 
     // Failing tool: the OUT row gets a red ✗ (is_error from the ToolResult).
     at(55, MockEv::User("read the deployment config"));
@@ -849,6 +871,57 @@ fn build_events() -> Vec<(u64, MockEv)> {
             result: "✓ all tests pass (`cargo test -q`)".into(),
         }),
     );
+    // Subagent: its steps render nested inside the `agent` box (mirrors
+    // tui/app.rs `AgentEvent::Subagent`).
+    at(
+        10,
+        MockEv::Agent(AgentEvent::ToolCallStart {
+            id: "sa1".into(),
+            name: "agent".into(),
+            input: serde_json::Value::Null,
+        }),
+    );
+    for (i, (name, arg)) in [
+        ("grep", "unwrap\\(\\) src/tools"),
+        ("read", "src/tools/bash.rs"),
+        ("edit", "src/tools/bash.rs"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let sub = |event| {
+            MockEv::Agent(AgentEvent::Subagent {
+                parent: "sa1".into(),
+                event: Box::new(event),
+            })
+        };
+        at(
+            12,
+            sub(AgentEvent::ToolCallStart {
+                id: format!("c{i}"),
+                name: name.into(),
+                input: serde_json::json!({ "path": arg }),
+            }),
+        );
+        at(
+            14,
+            sub(AgentEvent::ToolCallEnd {
+                id: format!("c{i}"),
+                name: name.into(),
+                result: String::new(),
+                is_error: false,
+            }),
+        );
+    }
+    at(
+        10,
+        MockEv::Agent(AgentEvent::ToolCallEnd {
+            id: "sa1".into(),
+            is_error: false,
+            name: "agent".into(),
+            result: "Replaced 2 unwraps in bash.rs with `?`.\n\nFiles changed by this subagent: src/tools/bash.rs".into(),
+        }),
+    );
     at(10, MockEv::Agent(AgentEvent::TurnEnd));
 
     out
@@ -944,6 +1017,9 @@ struct MockApp {
     about_mode: bool,
     settings_mode: bool,
     settings_cursor: usize,
+    // Mirrors App::subagent_edit; the mock keeps the saved model in memory.
+    subagent_edit: Option<String>,
+    subagent_model: Option<String>,
     picker: Option<MockPicker>,
     localize: bool,
     thinking_budget: Option<u32>,
@@ -955,6 +1031,8 @@ struct MockApp {
     quota_bar: bool,        // Settings toggle (mirrors tui)
     show_logs: bool,        // F12 debug overlay (mirrors tui)
     pending_tool: Option<(String, Option<&'static str>, Instant, String)>,
+    /// Steps of the running subagent (the `agent` box), mirrors tui `subagent_steps`.
+    sub_steps: Vec<SubStep>,
     tool_durations: Vec<Option<Duration>>,
     replaying: bool,
     replay_tool_idx: usize,
@@ -964,6 +1042,9 @@ struct MockApp {
     history_idx: Option<usize>,
     history_stash: String,
     queued_input: Option<String>,
+    /// Mid-run messages (Enter while busy); the mock delivers them at the next
+    /// tool end / turn end, where the real agent would.
+    steers: Vec<String>,
     jobs_running: Vec<(u32, String, Instant)>,
     tool_boxes: Vec<MockToolBox>,
     timeline: Vec<MockTimelineEntry>,
@@ -1018,6 +1099,8 @@ impl MockApp {
             about_mode: false,
             settings_mode: false,
             settings_cursor: 0,
+            subagent_edit: None,
+            subagent_model: None,
             picker: None,
             localize: true,
             thinking_budget: None,
@@ -1030,6 +1113,7 @@ impl MockApp {
             quota_bar: true,
             show_logs: false,
             pending_tool: None,
+            sub_steps: Vec::new(),
             tool_durations: Vec::new(),
             replaying: false,
             replay_tool_idx: 0,
@@ -1039,6 +1123,7 @@ impl MockApp {
             history_idx: None,
             history_stash: String::new(),
             queued_input: None,
+            steers: Vec::new(),
             jobs_running: Vec::new(),
             tool_boxes: Vec::new(),
             timeline: Vec::new(),
@@ -1293,6 +1378,7 @@ impl MockApp {
                 | AgentEvent::TurnEnd
                 | AgentEvent::Error(_)
                 | AgentEvent::Notice { .. }
+                | AgentEvent::Steered { .. }
                 | AgentEvent::Cancelled
         )
     }
@@ -1326,6 +1412,14 @@ impl MockApp {
 
     fn apply_agent(&mut self, ev: AgentEvent) {
         let p = self.palette;
+        let step_end = matches!(ev, AgentEvent::ToolCallEnd { .. } | AgentEvent::TurnEnd);
+        if step_end && !self.steers.is_empty() {
+            let text = std::mem::take(&mut self.steers).join("\n\n");
+            self.apply_agent(AgentEvent::Steered {
+                text,
+                interrupted: false,
+            });
+        }
         match ev {
             AgentEvent::TurnStart => {
                 self.status = MockStatus::Thinking;
@@ -1407,6 +1501,12 @@ impl MockApp {
                             p,
                         ));
                     } else {
+                        blk.extend(subagent_rows(
+                            &std::mem::take(&mut self.sub_steps),
+                            "",
+                            cw,
+                            p,
+                        ));
                         blk.extend(out_preview_rows(&tool_name, &result, is_error, cw, p));
                     }
                 }
@@ -1425,8 +1525,23 @@ impl MockApp {
                     full_output: result,
                 });
             }
+            AgentEvent::Subagent { event, .. } => match *event {
+                AgentEvent::ToolCallStart { id, name, input } => self.sub_steps.push(SubStep {
+                    arg: sirbone::permissions::tool_inner(&name, &input),
+                    id,
+                    name,
+                    done: None,
+                }),
+                AgentEvent::ToolCallEnd { id, is_error, .. } => {
+                    if let Some(s) = self.sub_steps.iter_mut().rev().find(|s| s.id == id) {
+                        s.done = Some(is_error);
+                    }
+                }
+                _ => {}
+            },
             AgentEvent::Error(e) => {
                 self.flush_pending();
+                self.sub_steps.clear();
                 self.pending_tool = None; // no End will come — drop the "running" box
                 self.status = MockStatus::Idle;
                 self.busy = false;
@@ -1447,6 +1562,17 @@ impl MockApp {
                     format!("{glyph} {text}"),
                     st(color, false),
                 ))]);
+            }
+            AgentEvent::Steered { text, interrupted } => {
+                self.flush_pending();
+                let note = if interrupted {
+                    "⏹ interrupted · ↳ steer"
+                } else {
+                    "↳ steer"
+                };
+                self.push_block(vec![Line::from(Span::styled(note, st(p.info, false)))]);
+                let w = self.chat_w();
+                self.lines.extend(user_box(&text, w, p));
             }
             AgentEvent::Cancelled => {
                 self.flush_pending();
@@ -1605,6 +1731,24 @@ impl MockApp {
         self.auto_scroll = true;
     }
 
+    /// Mirrors `attach_prompt_paths` in tui/run.rs (no vision gate: the mock
+    /// has no provider).
+    fn attach_prompt_paths(&mut self, text: &str) {
+        let cwd = std::env::current_dir().unwrap_or_default();
+        let before = self.attachments.len();
+        let skipped =
+            sirbone::attachments::attach_named(&self.attach_dir, text, &cwd, &mut self.attachments);
+        let style = st(self.palette.accent, false);
+        let lines = self.attachments[before..]
+            .iter()
+            .map(|a| format!("  📎 {} (from path)", a.describe()))
+            .chain(skipped.iter().map(|s| format!("  image not attached: {s}")))
+            .collect::<Vec<_>>();
+        for l in lines {
+            self.lines.push(Line::from(Span::styled(l, style)));
+        }
+    }
+
     fn exec_slash(&mut self, cmd: &str) {
         let p = self.palette;
         let name = cmd.split_whitespace().next().unwrap_or("");
@@ -1618,6 +1762,13 @@ impl MockApp {
                         Span::styled("  /help", st(p.fg, false)),
                         Span::styled("  — show commands", st(p.muted, false)),
                     ]),
+                    Line::from(vec![
+                        Span::styled("  /permissions", st(p.fg, false)),
+                        Span::styled(
+                            "  — show or switch mode (workspace|full-access)",
+                            st(p.muted, false),
+                        ),
+                    ]),
                     Line::from(Span::styled("Skills:", st(p.accent, true))),
                     Line::from(vec![
                         Span::styled(format!("  /{DEMO_SKILL_NAME}"), st(p.fg, false)),
@@ -1626,6 +1777,11 @@ impl MockApp {
                 ];
                 blk.push(Line::default());
                 self.push_block(blk);
+            }
+            "permissions" => {
+                let arg = cmd.split_whitespace().nth(1).unwrap_or("");
+                let (Ok(msg) | Err(msg)) = sirbone::permissions::mode_command(arg);
+                self.push_block(vec![Line::from(Span::styled(msg, st(p.info, false)))]);
             }
             DEMO_SKILL_NAME => {
                 let mut blk = vec![Line::from(Span::styled(
@@ -1715,7 +1871,7 @@ impl MockApp {
         }
         // In-flight tool: transient "running" box (mirrors tui.rs).
         if let Some((name, mock_in, t0, clock)) = &self.pending_tool {
-            let blk = running_tool_block(
+            let mut blk = running_tool_block(
                 name,
                 mock_in.unwrap_or(""),
                 sp,
@@ -1724,6 +1880,11 @@ impl MockApp {
                 cw,
                 p,
             );
+            if !self.sub_steps.is_empty() {
+                let out = blk.pop();
+                blk.extend(subagent_rows(&self.sub_steps, sp, cw, p));
+                blk.extend(out);
+            }
             tail.push(if rail_open {
                 thread_blank(p)
             } else {
@@ -1843,6 +2004,19 @@ impl MockApp {
             Span::styled(
                 format!(" queued: {prev}{ell} · Esc drop "),
                 st(p.accent, false),
+            )
+        } else if !self.steers.is_empty() {
+            Span::styled(
+                format!(
+                    " steering ×{} · lands after the current step ",
+                    self.steers.len()
+                ),
+                st(p.info, false),
+            )
+        } else if self.busy && !self.input.is_empty() {
+            Span::styled(
+                " ⏎ steer · Alt-⏎ queue · Esc interrupt + send ",
+                st(p.muted, false),
             )
         } else if self.busy {
             Span::styled(" Esc cancel ", st(p.muted, false))
@@ -2075,6 +2249,18 @@ impl MockApp {
                 st(p.muted, false),
             ));
         }
+        // Non-default permission mode badge (mirrors tui.rs).
+        let mode = sirbone::permissions::mode();
+        if mode != sirbone::permissions::PermissionMode::Workspace {
+            let color = match mode {
+                sirbone::permissions::PermissionMode::FullAccess => p.err,
+                _ => p.info,
+            };
+            spans.push(Span::styled(
+                format!("  ·  ⚿ {}", mode.as_str()),
+                st(color, true),
+            ));
+        }
         spans.push(Span::styled(
             format!("  ·  theme:{}", palette_name),
             st(p.muted, false),
@@ -2251,7 +2437,19 @@ impl MockApp {
             None => "off".to_string(),
             Some(b) => format!("{}k", b / 1000),
         };
-        let rows: [(String, &str); 7] = [
+        let sub_label = match &self.subagent_edit {
+            Some(buf) => format!("Subagent model:  {buf}▏"),
+            None => format!(
+                "Subagent model:  {}",
+                self.subagent_model.as_deref().unwrap_or("(main model)")
+            ),
+        };
+        let sub_help = if self.subagent_edit.is_some() {
+            "Type a model id · enter save (empty = main model) · esc cancel."
+        } else {
+            "Model for `agent` subagents (cheaper/faster ok) — enter to edit; saved per project."
+        };
+        let rows: [(String, &str); 8] = [
             (
                 format!("Localize pre-pass:  {}", on(self.localize)),
                 "Run the localization pre-pass before each turn.",
@@ -2272,6 +2470,7 @@ impl MockApp {
                 format!("Thinking budget:  {think}"),
                 "Extended-thinking token budget — cycle off / 8k / 16k / 32k.",
             ),
+            (sub_label, sub_help),
             (
                 "Skills".to_string(),
                 "Choose which skills load for this project.",
@@ -2505,6 +2704,23 @@ fn run(
                             _ => app.about_mode = false,
                         }
                     } else if app.settings_mode {
+                        if let Some(buf) = &mut app.subagent_edit {
+                            match key.code {
+                                KeyCode::Char(c) => buf.push(c),
+                                KeyCode::Backspace => {
+                                    buf.pop();
+                                }
+                                KeyCode::Esc => app.subagent_edit = None,
+                                KeyCode::Enter => {
+                                    let m = app.subagent_edit.take().unwrap_or_default();
+                                    app.subagent_model =
+                                        Some(m.trim().to_string()).filter(|m| !m.is_empty());
+                                }
+                                _ => {}
+                            }
+                            terminal.draw(|f| app.render(f))?;
+                            continue;
+                        }
                         if app.picker.is_some() {
                             match key.code {
                                 KeyCode::Up => {
@@ -2552,6 +2768,12 @@ fn run(
                                     }
                                 };
                             }
+                            MockSettingsRow::SubagentModel => {
+                                if fwd {
+                                    app.subagent_edit =
+                                        Some(app.subagent_model.clone().unwrap_or_default());
+                                }
+                            }
                             MockSettingsRow::Skills => {
                                 if fwd {
                                     app.open_picker(MockPickerKind::Skills);
@@ -2597,6 +2819,11 @@ fn run(
                                 KeyCode::Enter if ui.editing => {
                                     app.prompt = None;
                                 }
+                                KeyCode::Char(c @ '1'..='9') => {
+                                    if ui.pick(c as usize - '0' as usize).is_some() {
+                                        app.prompt = None;
+                                    }
+                                }
                                 KeyCode::Up => ui.up(),
                                 KeyCode::Down => ui.down(),
                                 KeyCode::Char('e') => {
@@ -2629,6 +2856,15 @@ fn run(
                         } else {
                             match (key.code, shift) {
                                 (KeyCode::Char('q'), _) if alt => break,
+                                // Esc with a draft mid-run = interrupt + correct.
+                                (KeyCode::Esc, _) if app.busy && !app.input.is_empty() => {
+                                    let text = std::mem::take(&mut app.input);
+                                    app.push_history(&text);
+                                    app.apply_agent(AgentEvent::Steered {
+                                        text,
+                                        interrupted: true,
+                                    });
+                                }
                                 // First Esc drops a queued message; otherwise quit.
                                 (KeyCode::Esc, _) if app.queued_input.is_some() => {
                                     app.queued_input = None;
@@ -2707,13 +2943,20 @@ fn run(
                                 {
                                     let text = std::mem::take(&mut app.input);
                                     app.push_history(&text);
-                                    if app.busy && app.queued_input.is_none() {
-                                        app.queued_input = Some(text);
+                                    if app.busy && alt {
+                                        match app.queued_input {
+                                            None => app.queued_input = Some(text),
+                                            Some(_) => app.input = text, // one slot, keep the draft
+                                        }
+                                    } else if app.busy {
+                                        app.steers.push(text);
                                     } else if let Some(cmd) = text.strip_prefix('/') {
                                         app.exec_slash(cmd);
                                     } else {
-                                        // Same lifecycle as the real TUI: a submitted
+                                        // Same lifecycle as the real TUI: image paths in
+                                        // the prompt are attached, then the submitted
                                         // turn consumes the staged images.
+                                        app.attach_prompt_paths(&text);
                                         app.attachments.clear();
                                     }
                                 }
