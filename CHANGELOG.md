@@ -105,6 +105,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **`todo` is now `plan`, everywhere.** The model-facing tool is `plan` with a
+  `steps` field (the old `todos` field is still accepted), and the code follows:
+  `PlanStore`/`PlanStep`/`PlanStatus`, `ToolRegistry::plan`, TUI `plan_block`.
+  Sessions recorded with `todo` still replay in the TUI, VS Code, ACP and
+  session memory (`tools::plan::steps_from_call` reads both spellings). The
+  ablation token is now `SIRBONE_DISABLE=tool:plan`.
+- **VS Code plan view.** While a run works through it, the plan is a dock pinned
+  above the input: a head with the step count, a progress bar and the current
+  step, and a chevron (▾/▴) that folds the step list. When every step is done —
+  or the run ends first — the dock goes away and the plan becomes a tool-style
+  card in the chat ("Plan completed · 5/5" / "Plan stopped · 3/5") that expands
+  to the steps on click. The `Plan N/M` status-bar toggle is gone.
+
 - **VS Code Settings panel groups skills by the folder they come from.** The
   Skills list is split into sections — Global — ~/.sirbone/skills, Global —
   ~/.agents/skills (compat), Project — .sirbone/skills, Project —

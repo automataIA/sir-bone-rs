@@ -1236,12 +1236,36 @@ function getHtml(webview: vscode.Webview, a: Assets, cspNonce: string): string {
     outline: 1px solid var(--vscode-focusBorder, var(--accent)); outline-offset: 2px;
   }
   .activity-status { font-size: 11px; color: var(--muted); }
-  .todo-list, .agent-branches { list-style: none; padding: 0; margin: 0; }
-  .todo-item { display: flex; gap: 6px; padding: 3px 0; overflow-wrap: anywhere; }
-  .todo-item .tmark { flex: none; width: 1em; }
-  .todo-item.completed { color: var(--muted); }
-  .todo-item.completed .tmark { color: var(--ok); }
-  .todo-item.in_progress .tmark, .agent-state.running { color: var(--accent); }
+  .plan-list, .agent-branches { list-style: none; padding: 0; margin: 0; }
+  .plan-item { display: flex; gap: 6px; padding: 3px 0; overflow-wrap: anywhere; }
+  .plan-item .tmark { flex: none; width: 1em; }
+  .plan-item.completed { color: var(--muted); }
+  .plan-item.completed .tmark { color: var(--ok); }
+  .plan-item.in_progress .tmark, .agent-state.running { color: var(--accent); }
+  /* Live plan: pinned above the input while the run works through it. The head
+     (progress + current step) always shows; the chevron folds the step list. */
+  .plan-dock { margin-bottom: 8px; border: 1px solid var(--border); border-radius: 8px;
+               background: var(--vscode-editorWidget-background, var(--code-bg)); }
+  .plan-dock[hidden] { display: none; }
+  #plan-head { display: flex; align-items: center; gap: 8px; width: 100%; padding: 6px 10px; border: 0;
+               background: none; color: var(--fg); font: inherit; font-size: 12px; text-align: left; cursor: pointer; }
+  #plan-head:focus-visible { outline: 1px solid var(--vscode-focusBorder, var(--accent)); outline-offset: -2px; }
+  #plan-head .ic { flex: none; color: var(--accent); }
+  .pl-title { flex: none; font-weight: 600; }
+  .pl-count { flex: none; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .pl-bar { flex: none; width: 64px; height: 4px; border-radius: 2px; overflow: hidden;
+            background: color-mix(in srgb, var(--fg) 15%, transparent); }
+  .pl-fill { display: block; height: 100%; width: 0; background: var(--accent); transition: width .3s; }
+  .plan-card .pl-fill { background: var(--ok); }
+  .pl-cur { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--muted); }
+  .pl-chev { flex: none; color: var(--muted); font-size: 10px; }
+  .plan-dock .plan-list { max-height: min(30vh, 280px); overflow: auto; padding: 0 10px 8px; }
+  .plan-dock.collapsed .plan-list { display: none; }
+  /* Finished plan: a tool-style card in the chat, steps behind the chevron. */
+  .plan-card .t-inline { display: flex; align-items: center; gap: 8px; }
+  .plan-card:not(.expanded) .t-outline { display: none; }
+  .plan-card .t-out { white-space: normal; }
+  @media (prefers-reduced-motion: reduce) { .pl-fill { transition: none; } }
   .agent-state.completed { color: var(--ok); }
   .agent-state.failed, .job-output.failed summary { color: var(--danger); }
   .agent-root { font-size: 12px; font-weight: 600; }
@@ -1449,9 +1473,14 @@ function getHtml(webview: vscode.Webview, a: Assets, cspNonce: string): string {
   </div>
 
   <div id="bar">
-    <section id="plan-panel" class="activity-panel" aria-labelledby="plan-title" tabindex="-1" hidden>
-      <h2 id="plan-title">Plan</h2>
-      <ul id="plan-items" class="todo-list" role="list"></ul>
+    <section id="plan-dock" class="plan-dock" aria-label="Plan" hidden>
+      <button type="button" id="plan-head" aria-controls="plan-items" aria-expanded="true">
+        <svg class="ic" aria-hidden="true"><use href="#i-plan"/></svg><span class="pl-title">Plan</span>
+        <span class="pl-count" id="plan-count" role="status"></span>
+        <span class="pl-bar" aria-hidden="true"><span class="pl-fill" id="plan-fill"></span></span>
+        <span class="pl-cur" id="plan-cur"></span><span class="pl-chev" id="plan-chev" aria-hidden="true">▾</span>
+      </button>
+      <ul id="plan-items" class="plan-list" role="list"></ul>
     </section>
     <section id="agents-panel" class="activity-panel" aria-labelledby="agents-title" tabindex="-1" hidden>
       <h2 id="agents-title">Agent map</h2>
@@ -1464,7 +1493,6 @@ function getHtml(webview: vscode.Webview, a: Assets, cspNonce: string): string {
       <span class="sb" title="Context usage (peak vs window)"><svg class="ic"><use href="#i-gauge"/></svg><span class="ctxbar"><span id="ctxfill"></span></span><span id="ctxpct">—</span></span>
       <span class="sb" title="Permission mode — click to change"><svg class="ic"><use href="#i-shield"/></svg><button class="model-action" id="perm-mode">workspace</button></span>
       <span class="sb" title="5-hour quota window"><svg class="ic"><use href="#i-clock"/></svg><span id="quota">—</span></span>
-      <button type="button" class="sb model-action activity-toggle" id="plan-toggle" aria-controls="plan-panel" aria-expanded="false" hidden><svg class="ic" aria-hidden="true"><use href="#i-plan"/></svg><span id="plan-count" role="status"></span></button>
       <button type="button" class="sb model-action activity-toggle" id="agents-toggle" aria-controls="agents-panel" aria-expanded="false" hidden><svg class="ic" aria-hidden="true"><use href="#i-agents"/></svg><span id="agent-count" role="status"></span></button>
       <span class="sb" id="led" role="status" hidden><span class="dot"></span><span id="led-text"></span></span>
       <span id="stat"></span>
@@ -1643,50 +1671,87 @@ function getHtml(webview: vscode.Webview, a: Assets, cspNonce: string): string {
   const tools = Object.create(null);
   const jobOutputs = new Map();
   const pendingPlans = new Map(), agents = new Map();
-  const planToggle = $('plan-toggle'), agentsToggle = $('agents-toggle');
-  const planPanel = $('plan-panel'), agentsPanel = $('agents-panel');
-  const planItems = $('plan-items'), agentBranches = $('agent-branches');
+  const agentsToggle = $('agents-toggle'), agentsPanel = $('agents-panel');
+  const planDock = $('plan-dock'), planHead = $('plan-head'), planItems = $('plan-items');
+  const agentBranches = $('agent-branches');
   const setActivity = (toggle, panel, open) => {
     const hadFocus = panel.contains(document.activeElement);
     panel.hidden = !open;
     toggle.setAttribute('aria-expanded', String(open));
     if (!open && hadFocus) toggle.focus();
   };
-  for (const [toggle, panel, otherToggle, otherPanel] of [
-    [planToggle, planPanel, agentsToggle, agentsPanel],
-    [agentsToggle, agentsPanel, planToggle, planPanel],
-  ]) {
-    toggle.addEventListener('click', () => {
-      const open = panel.hidden;
-      if (open) setActivity(otherToggle, otherPanel, false);
-      setActivity(toggle, panel, open);
-      if (open) panel.focus();
-      stick();
-    });
-    panel.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape') { e.preventDefault(); setActivity(toggle, panel, false); stick(); }
-    });
-  }
-  const renderPlan = (items, show) => {
-    const first = planToggle.hidden;
-    planItems.replaceChildren();
-    if (!items.length) setActivity(planToggle, planPanel, false);
-    planToggle.hidden = !items.length;
-    let done = 0;
+  agentsToggle.addEventListener('click', () => {
+    const open = agentsPanel.hidden;
+    setActivity(agentsToggle, agentsPanel, open);
+    if (open) agentsPanel.focus();
+    stick();
+  });
+  agentsPanel.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') { e.preventDefault(); setActivity(agentsToggle, agentsPanel, false); stick(); }
+  });
+
+  // ── Plan: pinned dock while running, a chat card once finished ──
+  let plan = null, planTs = null;
+  const planDone = (items) => items.filter((i) => i.status === 'completed').length;
+  const planList = (items) => {
+    const ul = document.createElement('ul'); ul.className = 'plan-list'; ul.setAttribute('role', 'list');
     for (const item of items) {
       const st = item.status;
-      const row = document.createElement('li'); row.className = 'todo-item ' + st;
+      const row = document.createElement('li'); row.className = 'plan-item ' + st;
       const mark = document.createElement('span'); mark.className = 'tmark'; mark.setAttribute('aria-hidden', 'true');
       mark.textContent = st === 'completed' ? '✓' : st === 'in_progress' ? '◐' : '○';
-      if (st === 'completed') done++;
       const label = document.createElement('span');
       const status = document.createElement('span'); status.className = 'activity-status';
       status.textContent = st === 'completed' ? 'Completed' : st === 'in_progress' ? 'In progress' : 'Pending';
       label.append(document.createTextNode(item.content + ' · '), status);
-      row.append(mark, label); planItems.append(row);
+      row.append(mark, label); ul.append(row);
     }
-    $('plan-count').textContent = 'Plan ' + done + '/' + items.length;
-    if (first && show && items.length && agentsPanel.hidden) setActivity(planToggle, planPanel, true);
+    return ul;
+  };
+  const setPlanCollapsed = (collapsed) => {
+    planDock.classList.toggle('collapsed', collapsed);
+    planHead.setAttribute('aria-expanded', String(!collapsed));
+    $('plan-chev').textContent = collapsed ? '▴' : '▾';
+  };
+  planHead.addEventListener('click', () => { setPlanCollapsed(!planDock.classList.contains('collapsed')); stick(); });
+  const hidePlanDock = () => { planDock.hidden = true; planItems.replaceChildren(); };
+  // The plan leaves the dock and scrolls with the chat as a tool-style card:
+  // "Plan completed" when every step is done, "Plan stopped" when the run ended first.
+  const detachPlan = () => {
+    const items = plan; plan = null; hidePlanDock();
+    if (!items || !items.length) return;
+    const done = planDone(items), complete = done === items.length;
+    const box = clone('tool'); box.classList.add('plan-card');
+    box.querySelector('.t-head use').setAttribute('href', '#i-plan');
+    box.querySelector('.t-name').textContent = 'plan';
+    box.querySelector('.t-meta').textContent = planTs ? hhmm(planTs) : '';
+    box.querySelector('.t-inline .t-lbl').textContent = complete ? '✓' : '■';
+    const inEl = box.querySelector('.t-in');
+    inEl.textContent = (complete ? 'Plan completed' : 'Plan stopped') + ' · ' + done + '/' + items.length;
+    const bar = document.createElement('span'); bar.className = 'pl-bar'; bar.setAttribute('aria-hidden', 'true');
+    const fill = document.createElement('span'); fill.className = 'pl-fill'; fill.style.width = (100 * done / items.length) + '%';
+    bar.append(fill); box.querySelector('.t-inline').append(bar);
+    box.querySelector('.t-outline .t-lbl').textContent = 'STEPS';
+    box.querySelector('.t-out').replaceChildren(planList(items));
+    box.addEventListener('click', () => { box.classList.toggle('expanded'); stick(); });
+    end.before(box);
+    stick();
+  };
+  // live = a running turn (dock shown); a replayed session keeps only the
+  // latest list and detaches it in place.
+  const renderPlan = (items, live, ts) => {
+    plan = items; planTs = ts || planTs;
+    if (!items.length) { hidePlanDock(); return; }
+    const done = planDone(items);
+    if (done === items.length) { detachPlan(); return; }
+    if (!live) return;
+    const cur = items.find((i) => i.status === 'in_progress') || items.find((i) => i.status !== 'completed');
+    $('plan-count').textContent = done + '/' + items.length;
+    $('plan-fill').style.width = (100 * done / items.length) + '%';
+    $('plan-cur').textContent = cur ? cur.content : '';
+    $('plan-cur').title = cur ? cur.content : '';
+    planItems.replaceChildren(...planList(items).children);
+    planDock.hidden = false;
     stick();
   };
   const syncAgents = () => {
@@ -1747,6 +1812,7 @@ function getHtml(webview: vscode.Webview, a: Assets, cspNonce: string): string {
   };
   const closeTurnActivity = () => {
     pendingPlans.clear();
+    detachPlan();
     for (const agent of agents.values()) {
       if (agent.status === 'running') finishAgent(agent, 'interrupted');
     }
@@ -1774,7 +1840,8 @@ function getHtml(webview: vscode.Webview, a: Assets, cspNonce: string): string {
   };
   const addTool = (m) => {
     if (m.name === 'agent') { addAgent(m); return; }
-    if (m.name === 'todo') { pendingPlans.set(m.id, m.input?.todos); return; }
+    // todo/todos: sessions recorded before the tool was renamed to plan.
+    if (m.name === 'plan' || m.name === 'todo') { pendingPlans.set(m.id, m.input?.steps ?? m.input?.todos); return; }
     const box = clone('tool');
     box.querySelector('.t-name').textContent = m.name;
     box.querySelector('.t-meta').textContent = hhmm(m.ts);
@@ -1821,7 +1888,7 @@ function getHtml(webview: vscode.Webview, a: Assets, cspNonce: string): string {
       if (m.isError) add('err', 'Plan update failed · ' + (m.content || 'Unknown error'));
       else if (Array.isArray(items)) renderPlan(items.filter((item) =>
         typeof item?.content === 'string' && ['pending', 'in_progress', 'completed'].includes(item.status)
-      ).slice(0, 50), !m.replay);
+      ).slice(0, 50), !m.replay, m.ts);
       return;
     }
     const box = (m.id && tools[m.id]) || null;
@@ -2042,7 +2109,7 @@ function getHtml(webview: vscode.Webview, a: Assets, cspNonce: string): string {
     log.querySelectorAll('.row, .msg-actions').forEach((n) => n.remove());
     for (const k in tools) delete tools[k];
     jobOutputs.clear();
-    renderPlan([], false);
+    plan = null; planTs = null; hidePlanDock();
     pendingPlans.clear(); agents.clear(); agentBranches.replaceChildren();
     setActivity(agentsToggle, agentsPanel, false); syncAgents();
     nextAsk = null;

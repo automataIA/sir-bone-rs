@@ -40,7 +40,7 @@ async fn completion_retry(ctx: &AgentContext, spent: &mut usize) -> Option<Strin
     if std::env::var_os("SIRBONE_COMPLETION_CHECK").is_none() || *spent >= COMPLETION_CHECK_MAX {
         return None;
     }
-    let msg = unfinished_steps(&ctx.tools.todos.get())?;
+    let msg = unfinished_steps(&ctx.tools.plan.get())?;
     *spent += 1;
     crate::telemetry::add(&crate::telemetry::COMPLETION_CHECKS_FIRED, 1);
     ctx.events

@@ -19,7 +19,7 @@ use super::{
     markdown::md_to_lines,
     theme::{styled, Palette, PALETTES},
     widgets::{
-        fmt_elapsed, out_preview_rows, subagent_rows, thread_blank, thread_wrap, todo_block,
+        fmt_elapsed, out_preview_rows, subagent_rows, thread_blank, thread_wrap, plan_block,
         tool_box_row, tool_box_top, user_box, SubStep, THREAD_GUTTER, TIMELINE_W,
     },
 };
@@ -1242,23 +1242,20 @@ impl App {
                     (d, clk)
                 };
 
-                // The `todo` tool renders as a live checklist, not a generic
+                // The `plan` tool renders as a live checklist, not a generic
                 // IN/OUT box — parsed from the call input (structured items).
-                let todo_items = (name == "todo" && !is_error && result != "blocked")
+                let plan_steps = (!is_error && result != "blocked")
                     .then(|| {
                         tool_input.as_ref().and_then(|(_, _, inp, _, _)| {
-                            serde_json::from_value::<Vec<crate::tools::TodoItem>>(
-                                inp.get("todos")?.clone(),
-                            )
-                            .ok()
+                            crate::tools::plan::steps_from_call(&name, inp)
                         })
                     })
                     .flatten();
 
                 // Build the tool box block, then drop it onto the timeline rail.
                 let mut blk: Vec<Line<'static>> = Vec::new();
-                if let Some(items) = todo_items {
-                    blk.extend(todo_block(&items, start_clock.as_deref(), elapsed, cw, p));
+                if let Some(items) = plan_steps {
+                    blk.extend(plan_block(&items, start_clock.as_deref(), elapsed, cw, p));
                 } else if let Some(rest) = result.strip_prefix("Edited ") {
                     // Side-by-side (old | new) diff with its own framed box.
                     let (head, diff) = rest.split_once("\n\n").unwrap_or((rest, ""));

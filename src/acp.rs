@@ -339,9 +339,9 @@ async fn run_prompt(
                         json!({ "sessionId": sid, "update": update }),
                     );
                 }
-                // A `todo` call additionally streams the ACP-native plan view
+                // A `plan` call additionally streams the ACP-native plan view
                 // (Zed renders it as the agent's live step list).
-                if let Some(plan) = todo_plan_update(&ev) {
+                if let Some(plan) = plan_update(&ev) {
                     conn.notify(
                         "session/update",
                         json!({ "sessionId": sid, "update": plan }),
@@ -596,18 +596,14 @@ fn event_to_update(ev: &AgentEvent) -> Option<Value> {
     })
 }
 
-/// ACP-native plan view for the `todo` tool: a `sessionUpdate: "plan"` whose
+/// ACP-native plan view for the `plan` tool: a `sessionUpdate: "plan"` whose
 /// entries mirror the call's step list. Emitted alongside the regular
 /// `tool_call` update so clients without plan support still see the call.
-fn todo_plan_update(ev: &AgentEvent) -> Option<Value> {
+fn plan_update(ev: &AgentEvent) -> Option<Value> {
     let AgentEvent::ToolCallStart { name, input, .. } = ev else {
         return None;
     };
-    if name != "todo" {
-        return None;
-    }
-    let items: Vec<crate::tools::TodoItem> =
-        serde_json::from_value(input.get("todos")?.clone()).ok()?;
+    let items = crate::tools::plan::steps_from_call(name, input)?;
     let entries: Vec<Value> = items
         .iter()
         .map(|t| {
@@ -828,31 +824,31 @@ mod tests {
     }
 
     #[test]
-    fn todo_start_also_emits_plan_update() {
+    fn plan_start_also_emits_plan_update() {
         let ev = AgentEvent::ToolCallStart {
             id: "t1".into(),
-            name: "todo".into(),
-            input: json!({ "todos": [
+            name: "plan".into(),
+            input: json!({ "steps": [
                 { "content": "step one", "status": "completed" },
                 { "content": "step two", "status": "in_progress" },
             ]}),
         };
         // Regular tool_call still flows for clients without plan support.
         assert_eq!(event_to_update(&ev).unwrap()["sessionUpdate"], "tool_call");
-        let plan = todo_plan_update(&ev).unwrap();
+        let plan = plan_update(&ev).unwrap();
         assert_eq!(plan["sessionUpdate"], "plan");
         assert_eq!(plan["entries"][0]["status"], "completed");
         assert_eq!(plan["entries"][1]["content"], "step two");
     }
 
     #[test]
-    fn non_todo_tools_emit_no_plan() {
+    fn non_plan_tools_emit_no_plan() {
         let ev = AgentEvent::ToolCallStart {
             id: "t1".into(),
             name: "bash".into(),
             input: json!({ "command": "ls" }),
         };
-        assert!(todo_plan_update(&ev).is_none());
+        assert!(plan_update(&ev).is_none());
     }
 
     #[test]

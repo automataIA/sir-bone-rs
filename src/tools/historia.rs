@@ -347,8 +347,12 @@ fn extract_tool_facts(name: &str, input: &serde_json::Value, memory: &mut Sessio
                 }
             }
         }
-        "todo" => {
-            if let Some(items) = input.get("todos").and_then(|value| value.as_array()) {
+        "plan" | "todo" => {
+            if let Some(items) = input
+                .get("steps")
+                .or_else(|| input.get("todos"))
+                .and_then(|value| value.as_array())
+            {
                 for item in items {
                     let Some(content) = item.get("content").and_then(|value| value.as_str()) else {
                         continue;

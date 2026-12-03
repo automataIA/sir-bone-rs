@@ -5,11 +5,11 @@ expression: render(&mut app)
 ---
 "┌ sirbone ───────────────────────────────────────┐╭ Chronika ──────────────────╮"
 "│                                                ││▌ fix the parser bug        │"
-"│  ▌ fix the parser bug                          ││ ├ ● todo                   │"
+"│  ▌ fix the parser bug                          ││ ├ ● plan                   │"
 "│                                                ││ └ ● bash                   │"
 "│  ● On it — planning first.                     ││                            │"
 "│  │                                             ││                            │"
-"│  ● ▸ todo                                      ││                            │"
+"│  ● ▸ plan                                      ││                            │"
 "│  │     ✔ read the failing test                 ││                            │"
 "│  │     ❯ patch the parser                      ││                            │"
 "│  │     ☐ run the suite                         ││                            │"

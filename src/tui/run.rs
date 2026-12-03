@@ -2586,10 +2586,10 @@ mod snapshots {
     }
 
     #[test]
-    fn tool_box_and_todo_list() {
+    fn tool_box_and_plan_list() {
         let mut app = base();
-        let todo_input = serde_json::json!({
-            "todos": [
+        let plan_input = serde_json::json!({
+            "steps": [
                 {"content": "read the failing test", "status": "completed"},
                 {"content": "patch the parser", "status": "in_progress"},
                 {"content": "run the suite", "status": "pending"}
@@ -2601,12 +2601,12 @@ mod snapshots {
             ReplayEvent::Agent(AgentEvent::TurnEnd),
             ReplayEvent::Agent(AgentEvent::ToolCallStart {
                 id: "t1".into(),
-                name: "todo".into(),
-                input: todo_input,
+                name: "plan".into(),
+                input: plan_input,
             }),
             ReplayEvent::Agent(AgentEvent::ToolCallEnd {
                 id: "t1".into(),
-                name: "todo".into(),
+                name: "plan".into(),
                 result: "ok".into(),
                 is_error: false,
             }),

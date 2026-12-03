@@ -206,7 +206,7 @@ pub async fn run_doctor(cwd: &Path, cli: &Cli, system_prompt_chars: usize) -> Re
         true,
         format!("native tools registered: {native_tools} (~{native_schema_tokens} schema tokens)"),
     );
-    // `ask_user` and `todo` need a front-end, so a headless run carries fewer.
+    // `ask_user` and `plan` need a front-end, so a headless run carries fewer.
     let (headless_tools, headless_tokens) = make_tools(cwd, false).native_schema_cost();
     check(
         true,

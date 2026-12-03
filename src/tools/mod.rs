@@ -112,9 +112,9 @@ pub struct ToolRegistry {
     /// tool spawns into it, `job_status` reads it, the UI polls it for the
     /// status line and completion notifications.
     pub jobs: jobs::JobStore,
-    /// Live step list maintained by the `todo` tool; UIs read it to render the
+    /// Live step list maintained by the `plan` tool; UIs read it to render the
     /// model's current plan.
-    pub todos: todo::TodoStore,
+    pub plan: plan::PlanStore,
 }
 
 impl ToolRegistry {
@@ -133,18 +133,18 @@ impl ToolRegistry {
     /// projection. The model can refine either, but does not need a setup turn.
     pub fn start_plan(&self, task: &str) {
         self.notes.start_plan(task);
-        self.todos.set(vec![
-            todo::TodoItem {
+        self.plan.set(vec![
+            plan::PlanStep {
                 content: "Ispezionare la richiesta".into(),
-                status: todo::TodoStatus::InProgress,
+                status: plan::PlanStatus::InProgress,
             },
-            todo::TodoItem {
+            plan::PlanStep {
                 content: "Implementare la modifica".into(),
-                status: todo::TodoStatus::Pending,
+                status: plan::PlanStatus::Pending,
             },
-            todo::TodoItem {
+            plan::PlanStep {
                 content: "Verificare il risultato".into(),
-                status: todo::TodoStatus::Pending,
+                status: plan::PlanStatus::Pending,
             },
         ]);
     }
@@ -309,7 +309,7 @@ pub mod note;
 pub mod patch;
 pub mod read;
 pub mod spill;
-pub mod todo;
+pub mod plan;
 pub mod truncate;
 pub mod undo;
 pub mod verify;
@@ -331,7 +331,7 @@ pub use load_skill::LoadSkillTool;
 pub use note::{NoteStore, NoteTool};
 pub use patch::PatchTool;
 pub use read::ReadTool;
-pub use todo::{TodoItem, TodoStatus, TodoStore, TodoTool};
+pub use plan::{PlanStep, PlanStatus, PlanStore, PlanTool};
 pub use truncate::{truncate_output, DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES};
 pub use undo::{UndoStore, UndoTool};
 pub use verify::VerifyTool;

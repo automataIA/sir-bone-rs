@@ -215,20 +215,20 @@ pub fn tool_box_row(
     Line::from(row)
 }
 
-/// Rendered `todo` tool call: the model's live step list as a checklist.
+/// Rendered `plan` tool call: the model's live step list as a checklist.
 /// Completed steps are struck-through and dim, the in-progress one highlighted,
-/// pending ones plain — the "Update Todos" view Claude Code/Codex users expect.
-pub fn todo_block(
-    items: &[crate::tools::TodoItem],
+/// pending ones plain — the step-list view Claude Code/Codex users expect.
+pub fn plan_block(
+    items: &[crate::tools::PlanStep],
     start: Option<&str>,
     elapsed: Option<Duration>,
     w: usize,
     p: &Palette,
 ) -> Vec<Line<'static>> {
-    use crate::tools::TodoStatus;
+    use crate::tools::PlanStatus;
     let glyph_max = w.saturating_sub(7); // label(4) + mark(2) + margin
     let mut rows = Vec::with_capacity(items.len() + 1);
-    rows.push(tool_box_top("todo", start, elapsed, w, p));
+    rows.push(tool_box_top("plan", start, elapsed, w, p));
     for t in items {
         let content: String = if t.content.chars().count() > glyph_max {
             format!(
@@ -242,13 +242,13 @@ pub fn todo_block(
             t.content.clone()
         };
         let (mark, mark_style, text_style) = match t.status {
-            TodoStatus::Completed => (
+            PlanStatus::Completed => (
                 "✔ ",
                 styled(p.success, false),
                 styled(p.muted, false).add_modifier(Modifier::CROSSED_OUT),
             ),
-            TodoStatus::InProgress => ("❯ ", styled(p.info, true), styled(p.fg, true)),
-            TodoStatus::Pending => ("☐ ", styled(p.muted, false), styled(p.fg, false)),
+            PlanStatus::InProgress => ("❯ ", styled(p.info, true), styled(p.fg, true)),
+            PlanStatus::Pending => ("☐ ", styled(p.muted, false), styled(p.fg, false)),
         };
         rows.push(tool_box_row(
             "",
@@ -1063,28 +1063,28 @@ pub fn render_prompt_dialog(f: &mut Frame, ui: &PromptUi, p: &Palette) {
 #[cfg(test)]
 mod tests {
     use super::super::theme::PALETTES;
-    use super::{fmt_tok, todo_block, PromptUi};
+    use super::{fmt_tok, plan_block, PromptUi};
     use crate::agent::{Prompt, PromptKind, PromptQuestion};
-    use crate::tools::{TodoItem, TodoStatus};
+    use crate::tools::{PlanStep, PlanStatus};
 
     #[test]
-    fn todo_block_marks_and_strikethrough() {
+    fn plan_block_marks_and_strikethrough() {
         let items = vec![
-            TodoItem {
+            PlanStep {
                 content: "done step".into(),
-                status: TodoStatus::Completed,
+                status: PlanStatus::Completed,
             },
-            TodoItem {
+            PlanStep {
                 content: "current step".into(),
-                status: TodoStatus::InProgress,
+                status: PlanStatus::InProgress,
             },
-            TodoItem {
+            PlanStep {
                 content: "next step".into(),
-                status: TodoStatus::Pending,
+                status: PlanStatus::Pending,
             },
         ];
         let p = PALETTES[0].1;
-        let lines = todo_block(&items, Some("14:32"), None, 80, &p);
+        let lines = plan_block(&items, Some("14:32"), None, 80, &p);
         // header + one row per item
         assert_eq!(lines.len(), 4);
         let row_text = |i: usize| {
@@ -1094,7 +1094,7 @@ mod tests {
                 .map(|s| s.content.as_ref())
                 .collect::<String>()
         };
-        assert!(row_text(0).contains("todo"));
+        assert!(row_text(0).contains("plan"));
         assert!(row_text(1).contains("✔") && row_text(1).contains("done step"));
         assert!(row_text(2).contains("❯") && row_text(2).contains("current step"));
         assert!(row_text(3).contains("☐") && row_text(3).contains("next step"));

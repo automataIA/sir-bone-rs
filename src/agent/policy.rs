@@ -81,11 +81,11 @@ pub(crate) fn nudge_if_stuck(messages: &mut [Message]) {
 /// says *which* check failed and leaves the answer to the model — including the
 /// honest exit, since "I stopped early" is a valid outcome and forcing work would
 /// only trade a silent abort for a fabricated one.
-pub(crate) fn unfinished_steps(todos: &[crate::tools::todo::TodoItem]) -> Option<String> {
-    use crate::tools::todo::TodoStatus;
-    let pending: Vec<&crate::tools::todo::TodoItem> = todos
+pub(crate) fn unfinished_steps(steps: &[crate::tools::plan::PlanStep]) -> Option<String> {
+    use crate::tools::plan::PlanStatus;
+    let pending: Vec<&crate::tools::plan::PlanStep> = steps
         .iter()
-        .filter(|t| !matches!(t.status, TodoStatus::Completed))
+        .filter(|t| !matches!(t.status, PlanStatus::Completed))
         .collect();
     if pending.is_empty() {
         return None;
@@ -97,7 +97,7 @@ pub(crate) fn unfinished_steps(todos: &[crate::tools::todo::TodoItem]) -> Option
     Some(format!(
         "[system] Completion check: this run is ending, but the step list you wrote still has \
          unfinished items:\n{list}Finish them, or — if the work is done, or you decided to stop — \
-         update the list with `todo` and state plainly what you did not do. Do not mark a step \
+         update the list with `plan` and state plainly what you did not do. Do not mark a step \
          completed unless it is."
     ))
 }

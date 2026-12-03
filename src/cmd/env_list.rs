@@ -203,7 +203,7 @@ const VARS: &[(&str, &str, bool)] = &[
     ),
     (
         "SIRBONE_COMPLETION_CHECK",
-        "1 = before the run ends, pull it back once if the model's own todo list is unfinished",
+        "1 = before the run ends, pull it back once if the model's own plan is unfinished",
         false,
     ),
     (

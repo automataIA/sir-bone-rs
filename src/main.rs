@@ -14,7 +14,7 @@ use sirbone::{
     snapshot::Snapshots,
     tools::{
         BashTool, CodeMapTool, EditTool, GlobTool, GrepTool, HistoriaTool, JobStatusTool,
-        LoadSkillTool, NoteTool, ReadStamps, ReadTool, TodoTool, ToolRegistry, UndoStore, UndoTool,
+        LoadSkillTool, NoteTool, ReadStamps, ReadTool, PlanTool, ToolRegistry, UndoStore, UndoTool,
         VerifyTool, WebFetchTool, WebSearchTool, WriteTool,
     },
     types::{AgentEvent, ContentBlock, Message},
@@ -583,7 +583,7 @@ async fn expand_historia_command(input: &str, tools: &ToolRegistry) -> Result<Op
 }
 
 /// Tools whose only consumer is a human at a front-end: `ask_user` needs someone
-/// to answer, `todo` renders as the live plan in the TUI/ACP/VSCode. A SpecBench
+/// to answer, `plan` renders as the live plan in the TUI/ACP/VSCode. A SpecBench
 /// A/B (2026-08-07, 27 headless runs) recorded zero calls to either, against 726
 /// tokens of schema paid on every turn — so headless runs don't register them.
 /// `job_status` and `undo` also went uncalled there but stay: both work headless
@@ -599,7 +599,7 @@ fn make_tools(cwd: &Path, interactive: bool) -> ToolRegistry {
     t
 }
 
-/// The tool set of a subagent: headless (no `ask_user`/`todo`), no `agent`, and
+/// The tool set of a subagent: headless (no `ask_user`/`plan`), no `agent`, and
 /// no adoption of orphaned background jobs (the parent already did that).
 fn child_tools(cwd: &Path) -> ToolRegistry {
     base_tools(cwd, false, true)
@@ -672,8 +672,8 @@ fn base_tools(cwd: &Path, interactive: bool, child: bool) -> ToolRegistry {
         } else {
             t.register(sirbone::tools::AskUserTool);
         }
-        t.register(TodoTool {
-            store: t.todos.clone(),
+        t.register(PlanTool {
+            store: t.plan.clone(),
         });
     }
     if sirbone::oracle::load_test_command().is_some() {

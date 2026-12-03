@@ -1679,11 +1679,11 @@ mod tests {
 
     // --- completion check: fires on the model's own unfinished step list ---
 
-    fn steps(statuses: &[crate::tools::todo::TodoStatus]) -> Vec<crate::tools::todo::TodoItem> {
+    fn steps(statuses: &[crate::tools::plan::PlanStatus]) -> Vec<crate::tools::plan::PlanStep> {
         statuses
             .iter()
             .enumerate()
-            .map(|(i, &status)| crate::tools::todo::TodoItem {
+            .map(|(i, &status)| crate::tools::plan::PlanStep {
                 content: format!("step {i}"),
                 status,
             })
@@ -1692,7 +1692,7 @@ mod tests {
 
     #[test]
     fn completion_check_names_only_the_unfinished_steps() {
-        use crate::tools::todo::TodoStatus::*;
+        use crate::tools::plan::PlanStatus::*;
         let msg = unfinished_steps(&steps(&[Completed, InProgress, Pending]))
             .expect("an unfinished list must be reported");
         assert!(!msg.contains("step 0"), "completed steps are not feedback");
@@ -1703,7 +1703,7 @@ mod tests {
     /// finished its plan and a run that never wrote one must both end quietly.
     #[test]
     fn completion_check_is_silent_when_finished_or_unplanned() {
-        use crate::tools::todo::TodoStatus::*;
+        use crate::tools::plan::PlanStatus::*;
         assert!(unfinished_steps(&steps(&[Completed, Completed])).is_none());
         assert!(unfinished_steps(&[]).is_none());
     }

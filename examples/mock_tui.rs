@@ -214,13 +214,13 @@ fn build_events() -> Vec<(u64, MockEv)> {
                     .into(),
         }),
     );
-    // Todo checklist view (mirrors tui/app.rs `todo` special-case).
+    // Plan checklist view (mirrors tui/app.rs `plan` special-case).
     at(
         15,
         MockEv::Agent(AgentEvent::ToolCallStart {
             id: String::new(),
-            name: "todo".into(),
-            input: serde_json::json!({ "todos": [
+            name: "plan".into(),
+            input: serde_json::json!({ "steps": [
                 { "content": "Locate the AgentEvent definition", "status": "completed" },
                 { "content": "List variants with doc lines", "status": "in_progress" },
                 { "content": "Summarize renderer contract", "status": "pending" },
@@ -232,7 +232,7 @@ fn build_events() -> Vec<(u64, MockEv)> {
         MockEv::Agent(AgentEvent::ToolCallEnd {
             id: String::new(),
             is_error: false,
-            name: "todo".into(),
+            name: "plan".into(),
             result: "✔ Locate the AgentEvent definition\n❯ List variants with doc lines\n\
                      ☐ Summarize renderer contract\n1/3 completed"
                 .into(),
