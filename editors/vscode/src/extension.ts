@@ -515,7 +515,8 @@ function stepEvents(parent: string, st: any): any[] {
 
 // Auto-wake text is stored in the session's prompt, possibly after queued user text.
 const jobNoticeHeader = /^\[background job #(\d+) finished · exit (-?\d+|\?) · ([^\]\n]+)\] ([\s\S]*?)\nLog: ([^\n]+)\nLast lines:(?:\n|$)/;
-type JobNotice = { type: "job"; id: string; exit: string; duration: string; log: string; detail: string };
+// command/origin: shown as the notice title; origin = the launching subagent's description (live only).
+type JobNotice = { type: "job"; id: string; exit: string; duration: string; log: string; detail: string; command?: string; origin?: string };
 const backgroundJobLog = (output: string) => /^started background job #\d+ \(log: ([^\n]+?)\)\./.exec(output)?.[1];
 type UserTextEvent = { type: "user"; text: string } | JobNotice;
 function userTextEvents(text: string): UserTextEvent[] {
@@ -523,7 +524,7 @@ function userTextEvents(text: string): UserTextEvent[] {
   for (const part of text.split(/\n\n(?=\[background job #\d+ finished · exit )/)) {
     const m = jobNoticeHeader.exec(part);
     if (m) {
-      events.push({ type: "job", id: m[1], exit: m[2], duration: m[3], log: m[5], detail: m[4] + "\nLog: " + m[5] + "\n\n" + part.slice(m[0].length) });
+      events.push({ type: "job", id: m[1], exit: m[2], duration: m[3], log: m[5], command: m[4], detail: m[4] + "\nLog: " + m[5] + "\n\n" + part.slice(m[0].length) });
     } else {
       const previous = events.at(-1);
       if (previous?.type === "user") previous.text += "\n\n" + part;
@@ -638,7 +639,7 @@ function tailLines(file: string, n: number): string {
 class JobMonitor implements vscode.Disposable {
   private readonly item = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 50);
   // log path → chat session that launched it (jobs from the TUI/other sessions are not tracked).
-  private tracked = new Map<string, { session: string; at: number; command?: string }>();
+  private tracked = new Map<string, { session: string; at: number; command?: string; origin?: string }>();
   private running: JobInfo[] = [];
   private timer: NodeJS.Timeout | undefined;
   private disposed = false;
@@ -653,8 +654,8 @@ class JobMonitor implements vscode.Disposable {
 
   start() { void this.tick(); }
 
-  track(log: string, session: string, command?: string) {
-    this.tracked.set(log, { session, at: Date.now(), command });
+  track(log: string, session: string, command?: string, origin?: string) {
+    this.tracked.set(log, { session, at: Date.now(), command, origin });
     clearTimeout(this.timer);
     void this.tick();
   }
@@ -690,16 +691,20 @@ class JobMonitor implements vscode.Disposable {
       const t = this.tracked.get(j.log);
       if (j.state !== "done" || !t) continue;
       this.tracked.delete(j.log); // exactly once
-      this.finished({ ...j, command: j.command ?? t.command ?? null }, t.session);
+      this.finished({ ...j, command: j.command ?? t.command ?? null }, t.session, t.origin);
     }
     for (const [log, t] of this.tracked) if (Date.now() - t.at > 86400_000) this.tracked.delete(log);
     clearTimeout(this.timer);
     this.timer = setTimeout(() => void this.tick(), this.tracked.size > 0 || this.running.length > 0 ? 2000 : 30000);
   }
 
-  private finished(j: JobInfo, session: string) {
+  private finished(j: JobInfo, session: string, origin?: string) {
     const ok = j.exit === 0;
-    const msg = ok ? `✓ job #${j.id} finished · exit 0` : `✗ job #${j.id} · exit ${j.exit ?? "?"}`;
+    // Title = the command (what the job was), then which agent started it.
+    const cmd = (j.command ?? "?").split("\n")[0].trim();
+    const title = cmd.length > 60 ? cmd.slice(0, 59) + "…" : cmd;
+    const where = `job #${j.id}${origin ? ` · subagent «${origin}»` : ""} · ${fmtDur(jobElapsed(j))}`;
+    const msg = ok ? `✓ ${title} — ${where}` : `✗ ${title} — exit ${j.exit ?? "?"} · ${where}`;
     void (ok ? vscode.window.showInformationMessage(msg, "Open log") : vscode.window.showWarningMessage(msg, "Open log"))
       .then((c) => { if (c === "Open log") this.open(j.log); });
     const duration = fmtDur(jobElapsed(j));
@@ -707,7 +712,7 @@ class JobMonitor implements vscode.Disposable {
     const tail = tailLines(j.log, 20);
     const commandAndLog = `${j.command ?? "?"}\nLog: ${j.log}`;
     const text = `[background job #${j.id} finished · exit ${exit} · ${duration}] ${commandAndLog}\nLast lines:\n${tail}`;
-    this.wake(session, { type: "job", id: String(j.id), exit, duration, log: j.log, detail: commandAndLog + "\n\n" + tail }, text);
+    this.wake(session, { type: "job", id: String(j.id), exit, duration, log: j.log, command: j.command ?? undefined, origin, detail: commandAndLog + "\n\n" + tail }, text);
   }
 
   private render() {
@@ -897,7 +902,7 @@ class ChatViewProvider implements vscode.WebviewViewProvider {
       if (!this.sessionPath) this.sessionPath = newSessionPath(cwd);
       const images = msg.automatic ? [] : this.pendingImages.splice(0);
       const sessionPath = this.sessionPath;
-      this.activeChild = runTurn(view.webview, cwd, this.sessionPath, text, images, (log, command) => this.jobs.track(log, sessionPath, command), () => {
+      this.activeChild = runTurn(view.webview, cwd, this.sessionPath, text, images, (log, command, origin) => this.jobs.track(log, sessionPath, command, origin), () => {
         this.busy = false;
         this.activeChild = null;
         this.flushWakes();
@@ -920,7 +925,7 @@ function runTurn(
   sessionPath: string,
   prompt: string,
   images: string[],
-  onJob: (log: string, command?: string) => void,
+  onJob: (log: string, command?: string, origin?: string) => void,
   done: () => void
 ) {
   const cfg = vscode.workspace.getConfiguration("sirbone");
@@ -938,7 +943,9 @@ function runTurn(
   const child = cp.spawn(bin, ["-p", "--output-format", "stream-json", "--input-format", "stream-json", "--session", sessionPath, ...imageArgs, ...extra, prompt], { cwd, env });
 
   let sawResult = false;
+  // bash call id (a child's keyed "parent/id") → command; agent call id → description.
   const bashCmds = new Map<string, string | undefined>();
+  const agentLabels = new Map<string, string>();
   let buf = "";
   let err = "";
   const handle = (line: string) => {
@@ -949,7 +956,8 @@ function runTurn(
     switch (e.type) {
       case "text": webview.postMessage({ type: "stream_text", text: e.text }); break;
       case "thinking": webview.postMessage({ type: "stream_thinking", text: e.text }); break;
-      case "tool_start": if (e.name === "bash") bashCmds.set(e.id, typeof e.input?.command === "string" ? e.input.command : undefined); webview.postMessage({ type: "tool", id: e.id, name: e.name, input: e.input, ts: new Date().toISOString() }); break;
+      case "tool_start": if (e.name === "agent") agentLabels.set(e.id, String(e.input?.description || "subagent"));
+        if (e.name === "bash") bashCmds.set(e.id, typeof e.input?.command === "string" ? e.input.command : undefined); webview.postMessage({ type: "tool", id: e.id, name: e.name, input: e.input, ts: new Date().toISOString() }); break;
       case "tool_end": {
         const jobLog = bashCmds.has(e.id) ? backgroundJobLog(String(e.content ?? "")) : undefined;
         webview.postMessage({ type: "toolresult", id: e.id, isError: !!e.is_error, content: e.content, jobLog, ts: new Date().toISOString() });
@@ -958,7 +966,19 @@ function runTurn(
         break;
       }
       // A child step of an `agent` call, shown in the agent map.
-      case "subagent": webview.postMessage({ type: "substep", parent: e.parent, ev: e.event }); break;
+      case "subagent": {
+        // A subagent's background job is tracked like the main agent's, with
+        // the subagent as its origin.
+        const ev = e.event ?? {}, key = `${e.parent}/${ev.id}`;
+        if (ev.type === "tool_start" && ev.name === "bash") bashCmds.set(key, typeof ev.input?.command === "string" ? ev.input.command : undefined);
+        if (ev.type === "tool_end" && bashCmds.has(key)) {
+          const jobLog = backgroundJobLog(String(ev.content ?? ""));
+          if (jobLog) onJob(jobLog, bashCmds.get(key), agentLabels.get(e.parent));
+          bashCmds.delete(key);
+        }
+        webview.postMessage({ type: "substep", parent: e.parent, ev });
+        break;
+      }
       // An LLM request held back: queued behind the concurrency cap or backing off after a 429.
       case "throttle": webview.postMessage({ type: "throttle", kind: e.kind, limit: e.limit, attempt: e.attempt, max: e.max, secs: e.secs, reason: e.reason, text: e.text }); break;
       case "ctx": { const p = pct(Number(e.used)); if (p != null) webview.postMessage({ type: "stream_ctx", ctxPct: p }); break; }
@@ -1275,6 +1295,13 @@ function getHtml(webview: vscode.Webview, a: Assets, cspNonce: string): string {
   .plan-card .t-out { white-space: normal; }
   @media (prefers-reduced-motion: reduce) { .pl-fill { transition: none; } }
   .agent-state.completed { color: var(--ok); }
+  /* A background job started by a subagent, listed under its branch. */
+  .agent-jobs .t-step { white-space: normal; overflow-wrap: anywhere; }
+  .job-step .smark { color: var(--muted); }
+  .job-step.running .smark { color: var(--wait); animation: ringpulse 1.2s ease-in-out infinite; }
+  .job-step.ok .smark { color: var(--ok); }
+  .job-step.err, .job-step.err .smark { color: var(--danger); }
+  @media (prefers-reduced-motion: reduce) { .job-step.running .smark { animation: none; } }
   .agent-state.failed, .job-output.failed summary { color: var(--danger); }
   .agent-root { font-size: 12px; font-weight: 600; }
   .agent-branches { border-left: 1px solid var(--border); margin: 4px 0 2px 6px; }
@@ -1783,8 +1810,10 @@ function getHtml(webview: vscode.Webview, a: Assets, cspNonce: string): string {
     const steps = document.createElement('div');
     const output = document.createElement('pre'); output.hidden = true;
     detail.append(steps, output);
-    details.append(summary, detail); row.append(details); agentBranches.prepend(row);
-    agents.set(m.id, { state, steps, output, pending: new Map(), status: m.replay ? 'interrupted' : 'running', ts: Date.parse(m.ts || '') });
+    // Its background jobs stay visible under the branch, outside the fold.
+    const jobs = document.createElement('div'); jobs.className = 'agent-jobs';
+    details.append(summary, detail); row.append(details, jobs); agentBranches.prepend(row);
+    agents.set(m.id, { state, steps, output, jobs, label: String(m.input?.description || 'Subagent'), cmds: new Map(), pending: new Map(), status: m.replay ? 'interrupted' : 'running', ts: Date.parse(m.ts || '') });
     syncAgents();
   };
   const finishAgent = (agent, status, m) => {
@@ -1798,18 +1827,40 @@ function getHtml(webview: vscode.Webview, a: Assets, cspNonce: string): string {
     if (m?.content) { agent.output.textContent = m.content; agent.output.hidden = false; }
     syncAgents();
   };
+  // log path → the subagent row of a job it started (live and on replay).
+  const agentJobs = new Map();
+  const jobLine = (id, cmd) => 'job #' + id + ' ' + String(cmd || '').split('\\n')[0];
+  const addAgentJob = (agent, id, log, cmd) => {
+    const row = document.createElement('div'); row.className = 't-step job-step running';
+    const mark = document.createElement('span'); mark.className = 'smark'; mark.textContent = '●';
+    const text = document.createElement('span'); text.textContent = jobLine(id, cmd) + ' · running';
+    row.append(mark, text); row.title = String(cmd || '');
+    agent.jobs.append(row);
+    agentJobs.set(log, { agent, row, mark, text, cmd });
+  };
   const addJob = (m) => {
+    const owner = agentJobs.get(m.log);
+    const ok = m.exit === '0';
+    if (owner) {
+      owner.row.className = 't-step job-step ' + (ok ? 'ok' : 'err');
+      owner.mark.textContent = ok ? '✓' : '✗';
+      owner.text.textContent = jobLine(m.id, owner.cmd || m.command) + ' · ' + (ok ? '' : 'exit ' + m.exit + ' · ') + m.duration;
+    }
+    const origin = m.origin || owner?.agent.label;
     const event = document.createElement('details');
     event.className = 'job-output' + (m.exit !== '0' && m.exit !== '?' ? ' failed' : '');
     const summary = document.createElement('summary');
     summary.className = 't-line job-summary';
     const label = document.createElement('span'); label.className = 't-lbl'; label.textContent = 'OUT';
     const status = document.createElement('span');
-    status.textContent = 'Background job #' + m.id + ' finished · exit ' + m.exit + ' · ' + m.duration;
+    // Title: what ran and who started it, not just the exit code.
+    const output = jobOutputs.get(m.log);
+    const what = output ? 'Background job #' + m.id : jobLine(m.id, owner?.cmd || m.command);
+    status.textContent = what + (origin ? ' · subagent «' + origin + '»' : '') + ' · '
+      + (ok ? 'finished' : 'exit ' + m.exit) + ' · ' + m.duration;
     summary.append(label, status);
     const detail = document.createElement('pre'); detail.textContent = m.detail;
     event.append(summary, detail);
-    const output = jobOutputs.get(m.log);
     if (output) {
       event.classList.add('t-outline');
       event.addEventListener('click', (e) => e.stopPropagation());
@@ -1873,6 +1924,9 @@ function getHtml(webview: vscode.Webview, a: Assets, cspNonce: string): string {
     const agent = agents.get(m.parent), ev = m.ev || {};
     if (!agent) return;
     if (ev.type === 'tool_end') {
+      const job = /^started background job #(\\d+) \\(log: ([^\\n]+?)\\)\\./.exec(String(ev.content || ''));
+      if (job && agent.cmds.has(ev.id)) addAgentJob(agent, job[1], job[2], agent.cmds.get(ev.id));
+      agent.cmds.delete(ev.id);
       const mark = agent.pending.get(ev.id);
       if (mark) {
         mark.textContent = ev.is_error ? '✗' : '✓';
@@ -1885,7 +1939,10 @@ function getHtml(webview: vscode.Webview, a: Assets, cspNonce: string): string {
     const row = document.createElement('div'); row.className = 't-step';
     const mark = document.createElement('span'); mark.className = 'smark';
     let text;
-    if (ev.type === 'tool_start') { mark.textContent = '↳'; text = ev.name + ' ' + sumInput(ev.input); agent.pending.set(ev.id, mark); }
+    if (ev.type === 'tool_start') {
+      mark.textContent = '↳'; text = ev.name + ' ' + sumInput(ev.input); agent.pending.set(ev.id, mark);
+      if (ev.name === 'bash' && ev.input?.background) agent.cmds.set(ev.id, String(ev.input.command || ''));
+    }
     else if (ev.type === 'error') { row.classList.add('err'); mark.textContent = '✗'; text = String(ev.text || ''); }
     else { mark.textContent = '·'; text = String(ev.text || ''); }
     row.append(mark, document.createTextNode(text)); row.title = text;
@@ -2121,7 +2178,7 @@ function getHtml(webview: vscode.Webview, a: Assets, cspNonce: string): string {
     for (const k in tools) delete tools[k];
     jobOutputs.clear();
     plan = null; planTs = null; hidePlanDock();
-    pendingPlans.clear(); agents.clear(); agentBranches.replaceChildren();
+    pendingPlans.clear(); agents.clear(); agentJobs.clear(); agentBranches.replaceChildren();
     setActivity(agentsToggle, agentsPanel, false); syncAgents();
     nextAsk = null;
   };

@@ -147,7 +147,8 @@ pub enum SessionEntry {
 
 /// One child step under an `agent` call, as persisted in
 /// [`SessionEntry::SubagentSteps`]: a tool call (`input` with long strings
-/// clipped, `is_error` once it ended, `result` only for a failure), or a
+/// clipped, `is_error` once it ended, `result` only for a failure or a
+/// background job's start line), or a
 /// message line (`name` = `"error"`/`"notice"`, body in `result`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SubagentStep {
@@ -163,6 +164,17 @@ pub struct SubagentStep {
 
 /// Longest string kept in a persisted step (a `write` body is not a summary).
 const STEP_CLIP: usize = 200;
+
+/// The start line of a background job (`started background job #N (log: PATH).`),
+/// kept whole — a clip would cut the log path — so a replay can tie the job
+/// to the subagent that launched it.
+fn job_start(result: &str) -> Option<String> {
+    if !result.starts_with("started background job #") {
+        return None;
+    }
+    let end = result.find(").")? + 2;
+    Some(result[..end].to_string())
+}
 
 fn clip_strings(v: &serde_json::Value) -> serde_json::Value {
     use serde_json::Value;
@@ -248,7 +260,10 @@ impl SubagentLog {
                     } => {
                         if let Some(s) = steps.iter_mut().rev().find(|s| s.id == *id) {
                             s.is_error = Some(*is_error);
-                            s.result = is_error.then(|| truncate_chars(result, STEP_CLIP));
+                            s.result = match is_error {
+                                true => Some(truncate_chars(result, STEP_CLIP)),
+                                false => job_start(result),
+                            };
                         }
                     }
                     AgentEvent::Error(text) => steps.push(line("error", text)),
@@ -1648,6 +1663,56 @@ mod tests {
             })
             .collect();
         assert_eq!(kinds, ["start", "fail", "notice"]);
+    }
+
+    #[test]
+    fn subagent_job_start_survives_with_its_full_log_path() {
+        use crate::types::AgentEvent;
+        let log_path = format!("/home/u/.sirbone/jobs/{}/7.log", "d".repeat(300));
+        let mut log = SubagentLog::default();
+        for event in [
+            AgentEvent::ToolCallStart {
+                id: "b1".into(),
+                name: "bash".into(),
+                input: serde_json::json!({ "command": "make", "background": true }),
+            },
+            AgentEvent::ToolCallEnd {
+                id: "b1".into(),
+                name: "bash".into(),
+                result: format!("started background job #7 (log: {log_path}). Don't busy-wait."),
+                is_error: false,
+            },
+            AgentEvent::ToolCallStart {
+                id: "r1".into(),
+                name: "read".into(),
+                input: serde_json::json!({ "path": "a" }),
+            },
+            AgentEvent::ToolCallEnd {
+                id: "r1".into(),
+                name: "read".into(),
+                result: "file body".into(),
+                is_error: false,
+            },
+        ] {
+            log.observe(&AgentEvent::Subagent {
+                parent: "a1".into(),
+                event: Box::new(event),
+            });
+        }
+        let Some(SessionEntry::SubagentSteps { steps, .. }) = log.observe(&AgentEvent::ToolCallEnd {
+            id: "a1".into(),
+            name: "agent".into(),
+            result: String::new(),
+            is_error: false,
+        }) else {
+            panic!("flushed on the parent's end");
+        };
+        assert_eq!(
+            steps[0].result.as_deref(),
+            Some(format!("started background job #7 (log: {log_path}).").as_str())
+        );
+        // An ordinary success still persists no result.
+        assert_eq!(steps[1].result, None);
     }
 
     #[test]

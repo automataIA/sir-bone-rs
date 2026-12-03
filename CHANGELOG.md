@@ -66,6 +66,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Subagent background jobs are tracked, titled and placed under their
+  subagent.** VS Code only watched jobs started by the main agent, so a job a
+  subagent launched never notified nor woke the chat. It is now tracked with the
+  subagent as its origin. Job notices carry a title — the command and who
+  started it (`✓ cmake --build … — job #12 · subagent «builder» · 3m12s`)
+  instead of a bare `exit 0` — and in the agent map the job sits under the
+  launching subagent's branch (running / ✓ / ✗ with duration), outside the
+  folded step list. Sessions now persist a successful child step's job start
+  line, so a replay re-links the job to its subagent.
+
 - **Stop and steering reach running tools.** A Stop (Ctrl-C / SIGINT, VS Code
   stop button, Esc) used to wait for the running tool batch to finish — a
   foreground `bash` until its timeout, a subagent until its last turn. Tool
