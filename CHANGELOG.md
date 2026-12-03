@@ -66,6 +66,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Unit tests no longer adopt the user's orphaned background jobs.** Building
+  the tool registry in a binary unit test ran `restore_orphans` on the real
+  `~/.sirbone/jobs`: it claimed the user's orphans and, with one still running,
+  panicked (`no reactor running`) re-watching it outside a Tokio runtime.
+  Adoption is now skipped under `cfg(test)`; production is unchanged.
+
 - **Subagent background jobs are tracked, titled and placed under their
   subagent.** VS Code only watched jobs started by the main agent, so a job a
   subagent launched never notified nor woke the chat. It is now tracked with the

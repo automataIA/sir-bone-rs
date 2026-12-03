@@ -626,8 +626,10 @@ fn base_tools(cwd: &Path, interactive: bool, child: bool) -> ToolRegistry {
     });
     // Adopt background jobs left behind by dead sirbone processes (their logs
     // and `.exit` sentinels persist on disk); completions then surface through
-    // the normal notification path.
-    if !child {
+    // the normal notification path. Never from unit tests: that would claim the
+    // user's real orphans in ~/.sirbone/jobs, and re-watching a live one needs a
+    // Tokio runtime a sync #[test] does not have.
+    if !child && !cfg!(test) {
         t.jobs.restore_orphans();
     }
     t.register(ReadTool {
