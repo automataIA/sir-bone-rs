@@ -6,10 +6,11 @@
 //! between LLM calls: after a tool batch (the text rides after the tool results —
 //! Anthropic requires `tool_result` blocks first) or when the model was about to
 //! finish (the run continues instead of ending). [`Steering::interrupt`] also
-//! aborts the LLM stream in flight; the partial generation is dropped (a partial
-//! Anthropic thinking block carries no signature and could not be resent) and
-//! the turn restarts with the correction. Running tools are never interrupted:
-//! every `tool_use` still gets its `tool_result`.
+//! aborts the step in flight: an LLM stream (the partial generation is dropped —
+//! a partial Anthropic thinking block carries no signature and could not be
+//! resent — and the turn restarts with the correction) or a tool batch (the
+//! running tools are cancelled and each `tool_use` gets an "interrupted"
+//! `tool_result`, so the correction lands now instead of after a long command).
 
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -25,8 +26,8 @@ pub struct Steering {
 #[derive(Default)]
 struct Inner {
     pending: Vec<String>,
-    /// Cancels the LLM stream of the turn in flight, if one is open.
-    stream: Option<CancellationToken>,
+    /// Cancels the step in flight (LLM stream or tool batch), if one is open.
+    step: Option<CancellationToken>,
 }
 
 impl Steering {
@@ -39,12 +40,12 @@ impl Steering {
         self.lock().pending.push(text.into());
     }
 
-    /// Queue `text` and abort the LLM stream in flight so the correction lands
-    /// now. With tools running instead, this degrades to [`Steering::push`].
+    /// Queue `text` and abort the step in flight so the correction lands now.
+    /// Between steps this is [`Steering::push`].
     pub fn interrupt(&self, text: impl Into<String>) {
         let mut inner = self.lock();
         inner.pending.push(text.into());
-        if let Some(token) = &inner.stream {
+        if let Some(token) = &inner.step {
             token.cancel();
         }
     }
@@ -59,16 +60,16 @@ impl Steering {
         !self.lock().pending.is_empty()
     }
 
-    /// A token for one LLM stream: cancelled by the run's token or by
-    /// [`Steering::interrupt`]. Pending messages are kept.
-    pub(crate) fn open_stream(&self, run: &CancellationToken) -> CancellationToken {
+    /// A token for one step (an LLM stream or a tool batch): cancelled by the
+    /// run's token or by [`Steering::interrupt`]. Pending messages are kept.
+    pub(crate) fn open_step(&self, run: &CancellationToken) -> CancellationToken {
         let token = run.child_token();
-        self.lock().stream = Some(token.clone());
+        self.lock().step = Some(token.clone());
         token
     }
 
-    pub(crate) fn close_stream(&self) {
-        self.lock().stream = None;
+    pub(crate) fn close_step(&self) {
+        self.lock().step = None;
     }
 }
 
@@ -82,14 +83,14 @@ mod tests {
         let run = CancellationToken::new();
         // No stream open: interrupt only queues.
         s.interrupt("a");
-        let stream = s.open_stream(&run);
+        let stream = s.open_step(&run);
         assert!(!stream.is_cancelled());
         s.push("b");
         assert!(!stream.is_cancelled(), "push never aborts");
         s.interrupt("c");
         assert!(stream.is_cancelled());
         assert!(!run.is_cancelled(), "the run itself keeps going");
-        s.close_stream();
+        s.close_step();
         assert!(s.has_pending());
         assert_eq!(s.take(), ["a", "b", "c"]);
         assert!(!s.has_pending());
@@ -99,7 +100,7 @@ mod tests {
     fn run_cancel_reaches_the_stream_token() {
         let s = Steering::default();
         let run = CancellationToken::new();
-        let stream = s.open_stream(&run);
+        let stream = s.open_step(&run);
         run.cancel();
         assert!(stream.is_cancelled());
     }

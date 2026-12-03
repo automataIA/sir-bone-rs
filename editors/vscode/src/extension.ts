@@ -1145,6 +1145,8 @@ function getHtml(webview: vscode.Webview, a: Assets, cspNonce: string): string {
   .notice { align-self: stretch; color: var(--warn); font-size: 12px; }
   .notice::before { content: '⚠ '; }
   .notice.steer { color: var(--muted); }
+  /* A steer typed mid-run, not yet delivered to the agent. */
+  .user.pending { opacity: .55; border-style: dashed; }
   .notice.steer::before { content: ''; }
 
   /* Markdown (assistant) */
@@ -1484,6 +1486,7 @@ function getHtml(webview: vscode.Webview, a: Assets, cspNonce: string): string {
       <span><kbd>/</kbd> commands</span>
       <span><kbd>@</kbd> files</span>
       <span><kbd>Enter</kbd> send · steer while running</span>
+      <span><kbd>Esc</kbd> stop</span>
       <span><kbd>⌥↵</kbd> queue</span>
       <span><kbd>⇧↵</kbd> newline</span>
     </div>
@@ -1661,7 +1664,7 @@ function getHtml(webview: vscode.Webview, a: Assets, cspNonce: string): string {
       stick();
     });
     panel.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape') { setActivity(toggle, panel, false); stick(); }
+      if (e.key === 'Escape') { e.preventDefault(); setActivity(toggle, panel, false); stick(); }
     });
   }
   const renderPlan = (items, show) => {
@@ -1843,24 +1846,37 @@ function getHtml(webview: vscode.Webview, a: Assets, cspNonce: string): string {
   $('q-drop').addEventListener('click', () => setQueued(null));
   const runStat = () => { stat.textContent = unacked.length ? 'steering ×' + unacked.length + ' · lands after the current step' : 'running…'; };
   const takeDraft = () => { const t = inp.value.trim(); inp.value = ''; grow(); return t; };
+  // Undelivered steers stay visible as dimmed bubbles until 'steered' lands
+  // them (or the run ends and they go back to the input / next message).
+  let pendingEls = [];
+  const dropPending = () => { pendingEls.forEach((el) => el.remove()); pendingEls = []; };
   const steer = (interrupt) => {
     const text = takeDraft();
     if (!text) return;
     unacked.push(text); runStat();
+    const el = clone('user'); el.classList.add('pending'); el.textContent = text;
+    el.title = interrupt ? 'interrupting the current step…' : 'queued · lands after the current step';
+    end.before(el); pendingEls.push(el); stick();
     vscode.postMessage({ type: 'steer', text, interrupt });
   };
+  const stop = () => { stopped = true; vscode.postMessage({ type: 'stop' }); };
   // Send button: arrow when idle; mid-run an X that interrupts — with a draft
   // the draft is the correction, with an empty input it stops the run.
   const onSend = () => {
     if (!busy.checked) return submit();
     if (inp.value.trim()) return steer(true);
-    stopped = true; vscode.postMessage({ type: 'stop' });
+    stop();
   };
+  // Esc always stops a run, whatever is in the input (open prompts and the
+  // suggestion list handle their own Esc first).
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && !e.defaultPrevented && busy.checked) { e.preventDefault(); stop(); }
+  });
   // Run ended: undelivered steers + the queue either become the next message
   // or, after a stop, go back into the input for review.
   const afterRun = (ok) => {
     const left = unacked.concat(queued ? [queued] : []).join('\\n\\n');
-    unacked = []; setQueued(null);
+    unacked = []; setQueued(null); dropPending();
     const wasStopped = stopped; stopped = false;
     if (!left) return;
     if (ok && !wasStopped) { nextAsk = left; return; } // sent on 'idle'
@@ -2233,7 +2249,7 @@ function getHtml(webview: vscode.Webview, a: Assets, cspNonce: string): string {
     else if (m.type === 'attachError') add('err', m.text);
     else if (m.type === 'steered') {
       finalizeStream();
-      unacked = []; // one delivery drains the agent's whole inbox
+      unacked = []; dropPending(); // one delivery drains the agent's whole inbox
       add('notice', m.interrupted ? '⏹ interrupted · ↳ steer' : '↳ steer', 'steer');
       add('user', m.text); runStat();
     }

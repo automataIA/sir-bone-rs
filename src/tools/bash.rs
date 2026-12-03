@@ -32,6 +32,26 @@ pub struct BashTool {
     pub jobs: JobStore,
 }
 
+/// Kills a foreground command's process group when dropped while armed.
+/// Negative pid = whole group; the `kill` binary avoids the unsafe FFI that
+/// `unsafe_code = "forbid"` rules out. `--` is required: without it `kill`
+/// swallows the negative pid as an option and silently signals nothing.
+struct GroupKill(Option<u32>);
+
+impl Drop for GroupKill {
+    fn drop(&mut self) {
+        if let Some(pid) = self.0 {
+            // The group may already be gone; that race is harmless and must
+            // not leak `kill` diagnostics into the caller.
+            let _ = std::process::Command::new("kill")
+                .args(["-KILL", "--", &format!("-{pid}")])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
+}
+
 #[async_trait]
 impl TypedTool for BashTool {
     type Input = BashInput;
@@ -68,9 +88,10 @@ impl TypedTool for BashTool {
                 log.display()
             ));
         }
-        // process_group(0): bash leads its own group, so on timeout we can signal
-        // the whole group (bash + grandchildren) instead of just the leader.
-        // kill_on_drop is belt-and-suspenders for the leader when the future drops.
+        // process_group(0): bash leads its own group, so the whole group (bash +
+        // grandchildren) can be signalled — on timeout, and when the future is
+        // dropped by a user Stop/interrupt. kill_on_drop alone would reach only
+        // the leader and leave e.g. a `cargo build` running.
         let mut command = Command::new("bash");
         command
             .arg("-c")
@@ -83,37 +104,21 @@ impl TypedTool for BashTool {
             .kill_on_drop(true)
             .spawn()
             .context("failed to spawn bash")?;
-        let pid = child.id();
+        let mut group = GroupKill(child.id());
         let fut = child.wait_with_output();
-        let output = match tokio::time::timeout(Duration::from_millis(input.timeout_ms), fut).await
-        {
-            Ok(res) => res.context("failed to spawn bash")?,
-            Err(_) => {
-                // Negative pid = whole process group; the `kill` binary avoids
-                // the unsafe FFI that `unsafe_code = "forbid"` rules out.
-                if let Some(pid) = pid {
-                    // `--` is required: without it `kill` swallows the negative
-                    // pid as an option and silently signals nothing.
-                    let _ = Command::new("kill")
-                        .arg("-KILL")
-                        .arg("--")
-                        .arg(format!("-{pid}"))
-                        // The process group may exit between the timeout and
-                        // this cleanup attempt; that race is harmless and
-                        // should not leak `kill` diagnostics into the caller.
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .status()
-                        .await;
-                }
-                bail!(
-                    "command timed out after {}ms (process group killed). For long-running work, \
-                     raise timeout_ms, or run it in the background (e.g. \
-                     `nohup CMD >out.log 2>&1 &`) and poll the log.",
-                    input.timeout_ms
-                );
-            }
+        let Ok(output) = tokio::time::timeout(Duration::from_millis(input.timeout_ms), fut).await
+        else {
+            // `group` drops here and kills the process group.
+            bail!(
+                "command timed out after {}ms (process group killed). For long-running work, \
+                 raise timeout_ms, or run it in the background (e.g. \
+                 `nohup CMD >out.log 2>&1 &`) and poll the log.",
+                input.timeout_ms
+            );
         };
+        let output = output.context("failed to spawn bash")?;
+        // Exited normally: its pid may be recycled, so never signal it now.
+        group.0 = None;
 
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -295,6 +300,33 @@ mod tests {
         assert!(
             survivors.stdout.is_empty(),
             "orphaned sleep survived: {}",
+            String::from_utf8_lossy(&survivors.stdout)
+        );
+    }
+
+    // A user Stop/interrupt drops the run future mid-command: the whole group
+    // must die then too, not only the bash leader (kill_on_drop's reach).
+    #[tokio::test]
+    async fn dropping_the_run_kills_the_process_group() {
+        let tool = BashTool::default();
+        let run = tool.run(BashInput {
+            command: "sleep 4794 & sleep 4794".into(),
+            timeout_ms: 60_000,
+            background: false,
+        });
+        assert!(tokio::time::timeout(Duration::from_millis(300), run)
+            .await
+            .is_err());
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let survivors = Command::new("pgrep")
+            .arg("-f")
+            .arg("sleep 4794")
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            survivors.stdout.is_empty(),
+            "sleep survived the drop: {}",
             String::from_utf8_lossy(&survivors.stdout)
         );
     }

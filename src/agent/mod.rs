@@ -480,6 +480,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn interrupt_cancels_the_running_tool_batch() {
+        let mut reg = ToolRegistry::new();
+        reg.register(crate::tools::BashTool::default());
+        let client = SteerClient::new(
+            vec![
+                make_tool_turn(
+                    "c1",
+                    "bash",
+                    serde_json::json!({"command": "sleep 4795", "timeout_ms": 60000}),
+                ),
+                make_text_turn("fixed"),
+            ],
+            usize::MAX,
+            true,
+        );
+        let steering = client.steering.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            steering.interrupt("wrong file");
+        });
+        let started = std::time::Instant::now();
+        let (_, events) = run_steered(client.clone(), reg).await;
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        assert_eq!(steered(&events), [true]);
+        let seen = client.seen.lock().unwrap();
+        // The cancelled call is still answered, then the correction follows.
+        let result = &seen[1][seen[1].len() - 2];
+        assert!(result.content.iter().any(|b| matches!(
+            b,
+            ContentBlock::ToolResult { content, is_error: true, .. } if content.contains("interrupted")
+        )));
+        assert_eq!(extract_text(&seen[1].last().unwrap().content), "wrong file");
+    }
+
+    #[tokio::test]
     async fn steer_on_the_final_answer_keeps_the_run_going() {
         let client = SteerClient::new(
             vec![make_text_turn("done"), make_text_turn("redone")],

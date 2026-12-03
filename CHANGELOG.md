@@ -66,6 +66,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Stop and steering reach running tools.** A Stop (Ctrl-C / SIGINT, VS Code
+  stop button, Esc) used to wait for the running tool batch to finish — a
+  foreground `bash` until its timeout, a subagent until its last turn. Tool
+  batches now run under a per-step cancellation token: Stop and a steering
+  interrupt cancel the tools in flight, each call is still answered
+  (`interrupted by the user before it finished`), subagents inherit the token,
+  and a dropped `bash` call kills its whole process group (grandchildren
+  included, not only the leader). An interrupt now lands at once instead of
+  after the batch. VS Code: Esc always stops the run, and undelivered steers
+  stay visible as dimmed bubbles until the agent receives them.
+
 - **Times follow the system clock.** VS Code tool cards showed the UTC hour
   during a live run (the time was sliced out of a UTC ISO string); they now use
   the local zone and DST, like replayed sessions. CLI log lines are stamped in

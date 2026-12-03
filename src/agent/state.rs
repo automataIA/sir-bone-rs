@@ -232,12 +232,21 @@ async fn run_loop(ctx: &mut AgentContext) -> Result<()> {
                 // choice, not evidence about how wide the model fans out.
                 crate::telemetry::add(&crate::telemetry::TOOL_BATCHES, 1);
                 crate::telemetry::add(&crate::telemetry::TOOL_CALLS_EMITTED, tcs.len() as u64);
-                let next = run_tools(tcs, ctx).await?;
+                // The batch runs under a step token: Stop (the run's token) and
+                // a steering interrupt both cancel the tools in flight, and
+                // subagents inherit it through `ctx.cancel`.
+                let step = ctx.steering.open_step(&ctx.cancel);
+                let run_cancel = std::mem::replace(&mut ctx.cancel, step.clone());
+                let next = run_tools(tcs, ctx).await;
+                ctx.cancel = run_cancel;
+                ctx.steering.close_step();
+                let next = next?;
+                let interrupted = step.is_cancelled() && !ctx.cancel.is_cancelled();
                 nudge_if_stuck(&mut ctx.messages);
                 if let Some(detector) = jev_detector.as_mut() {
                     detector.nudge(&mut ctx.messages).await;
                 }
-                if deliver_steering(ctx, false).await {
+                if deliver_steering(ctx, interrupted).await {
                     AgentState::Idle
                 } else {
                     next
@@ -614,12 +623,12 @@ pub(crate) async fn run_turn(ctx: &mut AgentContext) -> Result<AgentState> {
 
         // Per-stream token: the run's cancel reaches it, and so does a steering
         // interrupt — which must abort this stream without ending the run.
-        let stream = ctx.steering.open_stream(&ctx.cancel);
+        let stream = ctx.steering.open_step(&ctx.cancel);
         let result = ctx
             .client
             .run_turn(&messages, &ctx.tools, &ctx.events, &stream)
             .await;
-        ctx.steering.close_stream();
+        ctx.steering.close_step();
         let result = result?;
         let interrupted = stream.is_cancelled() && !ctx.cancel.is_cancelled();
         if stream.is_cancelled() && !interrupted {
@@ -1075,12 +1084,14 @@ async fn run_plain_tools(tool_calls: Vec<ToolCall>, ctx: &mut AgentContext) -> R
     let tools = ctx.tools.clone();
     let events = ctx.events.clone();
     let hooks = ctx.hooks.clone();
+    let cancel = ctx.cancel.clone();
 
     let results: Vec<Vec<Message>> = stream::iter(lanes)
         .map(|lane| {
             let tools = tools.clone();
             let events = events.clone();
             let hooks = hooks.clone();
+            let cancel = cancel.clone();
             async move {
                 let mut out = Vec::with_capacity(lane.len());
                 for tc in lane {
@@ -1096,7 +1107,16 @@ async fn run_plain_tools(tool_calls: Vec<ToolCall>, ctx: &mut AgentContext) -> R
                     // so the bench can tell dispatch from a blocked call, which
                     // still emits ToolCallStart/End.
                     crate::telemetry::add(&crate::telemetry::TOOL_CALLS_DISPATCHED, 1);
-                    let exec_result = tools.execute(&tc.name, tc.arguments.clone()).await;
+                    // Stop/interrupt drop the tool future (bash kills its
+                    // process group on drop); calls not yet started in this
+                    // lane are skipped. Every call still gets a result.
+                    let exec_result = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => Err(anyhow::anyhow!(
+                            "interrupted by the user before it finished"
+                        )),
+                        r = tools.execute(&tc.name, tc.arguments.clone()) => r,
+                    };
                     let (content, is_error) = match exec_result {
                         Ok(s) => (s, false),
                         Err(e) => (format!("Error: {e}"), true),
