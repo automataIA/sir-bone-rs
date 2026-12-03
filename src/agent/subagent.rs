@@ -546,6 +546,7 @@ fn forwarded(ev: &AgentEvent) -> bool {
         AgentEvent::ToolCallStart { .. }
             | AgentEvent::ToolCallEnd { .. }
             | AgentEvent::Notice { .. }
+            | AgentEvent::Throttle(_)
             | AgentEvent::Error(_)
     )
 }

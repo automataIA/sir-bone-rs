@@ -15,7 +15,7 @@ pub use markdown::{md_to_lines, PiHooks};
 pub use run::run_tui;
 pub use theme::{
     color_to_hex, ctx_usage_color, Palette, SirboneTheme, CATPPUCCIN, GRUVBOX, NORD, PALETTES,
-    ROSE_PINE, SIRBONE, TOKYO_NIGHT,
+    ROSE_PINE, SIRBONE, SOFT_AMBER, TOKYO_NIGHT,
 };
 pub use widgets::{
     build_kb_lines, fmt_elapsed, fmt_tok, job_gauge, kb_combo, kb_single, out_preview_rows,

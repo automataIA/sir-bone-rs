@@ -10,7 +10,7 @@ use super::{
     app::{format_tool_input, AgentStatus, App, Focus, PopupContent},
     boar::BrailleWidget,
     markdown::md_to_lines,
-    theme::{ctx_usage_color, styled, PALETTES},
+    theme::{ctx_usage_color, styled, PALETTES, SOFT_AMBER},
     widgets::{
         build_kb_lines, fmt_elapsed, fmt_tok, job_gauge, render_prompt_dialog,
         render_scroll_indicators, running_tool_block, subagent_rows, thread_blank, thread_wrap,
@@ -572,6 +572,21 @@ impl App {
                     styled(p.info, false),
                 ));
             }
+        }
+        // Held-back LLM request: blinking amber LED + live countdown.
+        if let Some((t, since)) = &self.throttle {
+            let lit = since.elapsed().as_millis() / 500 % 2 == 0;
+            let mut t = t.clone();
+            if let crate::types::Throttle::Backoff { secs, .. } = &mut t {
+                *secs = secs.saturating_sub(since.elapsed().as_secs());
+            }
+            let text = t.label();
+            spans.push(Span::styled("  ·  ", styled(p.muted, false)));
+            spans.push(Span::styled(
+                if lit { "●" } else { "○" },
+                styled(SOFT_AMBER, true),
+            ));
+            spans.push(Span::styled(format!(" {text}"), styled(SOFT_AMBER, false)));
         }
         f.render_widget(Paragraph::new(Line::from(spans)), area);
     }

@@ -586,6 +586,9 @@ function buildEnv(cfg: vscode.WorkspaceConfiguration, ctxWindow: number): NodeJS
   const subModel = cfg.get<string>("subagentModel", "").trim();
   if (subModel) env.SIRBONE_SUBAGENT_MODEL = subModel;
   else delete env.SIRBONE_SUBAGENT_MODEL;
+  const maxReq = cfg.get<number | null>("maxConcurrentRequests", null);
+  if (typeof maxReq === "number" && maxReq >= 0) env.SIRBONE_MAX_CONCURRENT_REQUESTS = String(Math.floor(maxReq));
+  else delete env.SIRBONE_MAX_CONCURRENT_REQUESTS;
   if (!cfg.get<boolean>("subagents", true)) env.SIRBONE_NO_SUBAGENTS = "1";
   env.SIRBONE_PERMISSION_MODE = cfg.get<string>("permissionMode", "workspace");
   if (!cfg.get<boolean>("grounding", true)) env.SIRBONE_NO_GROUNDING = "1";
@@ -948,6 +951,8 @@ function runTurn(
       }
       // A child step of an `agent` call, shown in the agent map.
       case "subagent": webview.postMessage({ type: "substep", parent: e.parent, ev: e.event }); break;
+      // An LLM request held back: queued behind the concurrency cap or backing off after a 429.
+      case "throttle": webview.postMessage({ type: "throttle", kind: e.kind, limit: e.limit, attempt: e.attempt, max: e.max, secs: e.secs, reason: e.reason, text: e.text }); break;
       case "ctx": { const p = pct(Number(e.used)); if (p != null) webview.postMessage({ type: "stream_ctx", ctxPct: p }); break; }
       case "ask": webview.postMessage({ type: "prompt", id: e.id, prompt: e.prompt }); break;
       case "error": webview.postMessage({ type: "error", text: e.text }); break;
@@ -1040,6 +1045,7 @@ function getHtml(webview: vscode.Webview, a: Assets, cspNonce: string): string {
     --code-bg: var(--vscode-textCodeBlock-background, rgba(127,127,127,.09));
     --ok: var(--vscode-charts-green, #3fb950);
     --warn: var(--vscode-charts-yellow, #d29922);
+    --wait: var(--vscode-charts-orange, #d18616);
     --danger: var(--vscode-errorForeground);
     --radius: 14px;
   }
@@ -1317,6 +1323,13 @@ function getHtml(webview: vscode.Webview, a: Assets, cspNonce: string): string {
   .ctxbar { width: 40px; height: 4px; border-radius: 2px; background: var(--code-bg); overflow: hidden; }
   #ctxfill { display: block; height: 100%; width: 0%; background: var(--ok); transition: width .3s, background .3s; }
   #statusbar #stat { margin-left: auto; }
+  /* Waiting LED: an LLM request queued or backing off after a rate limit. */
+  #led { color: var(--wait); }
+  #led[hidden] { display: none; }
+  #led .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--wait); flex: none;
+              box-shadow: 0 0 6px var(--wait); animation: ledblink 1s ease-in-out infinite; }
+  @keyframes ledblink { 50% { opacity: .2; box-shadow: none; } }
+  @media (prefers-reduced-motion: reduce) { #led .dot { animation: none; } }
   #hint { display: flex; gap: 12px; flex-wrap: wrap; font-size: 11px; color: var(--muted); padding: 6px 4px 0; }
   kbd { font-family: var(--vscode-editor-font-family); font-size: 10px; background: var(--code-bg);
         border: 1px solid var(--border); border-radius: 4px; padding: 0 4px; }
@@ -1451,6 +1464,7 @@ function getHtml(webview: vscode.Webview, a: Assets, cspNonce: string): string {
       <span class="sb" title="5-hour quota window"><svg class="ic"><use href="#i-clock"/></svg><span id="quota">—</span></span>
       <button type="button" class="sb model-action activity-toggle" id="plan-toggle" aria-controls="plan-panel" aria-expanded="false" hidden><svg class="ic" aria-hidden="true"><use href="#i-plan"/></svg><span id="plan-count" role="status"></span></button>
       <button type="button" class="sb model-action activity-toggle" id="agents-toggle" aria-controls="agents-panel" aria-expanded="false" hidden><svg class="ic" aria-hidden="true"><use href="#i-agents"/></svg><span id="agent-count" role="status"></span></button>
+      <span class="sb" id="led" role="status" hidden><span class="dot"></span><span id="led-text"></span></span>
       <span id="stat"></span>
     </div>
     <div id="composer-wrap">
@@ -2175,8 +2189,37 @@ function getHtml(webview: vscode.Webview, a: Assets, cspNonce: string): string {
     render(0);
   }
 
+  // Waiting LED: an LLM request (main agent or a subagent) is queued behind the
+  // concurrency cap or backing off after a rate limit. Shows a live countdown;
+  // the next piece of stream traffic means requests flow again and clears it.
+  const led = $('led'), ledText = $('led-text');
+  let ledTimer = null;
+  const clearThrottle = () => { if (ledTimer) { clearInterval(ledTimer); ledTimer = null; } led.hidden = true; };
+  const setThrottle = (t) => {
+    clearThrottle();
+    led.hidden = false;
+    if (t.kind !== 'backoff') {
+      ledText.textContent = t.text || 'queued';
+      led.title = 'Waiting for a free request slot: ' + (t.limit || '?') + ' requests already in flight';
+      return;
+    }
+    const what = String(t.reason || '').indexOf('429') >= 0 ? 'rate limited' : 'provider error';
+    const until = Date.now() + (Number(t.secs) || 0) * 1000;
+    const paint = () => {
+      const left = Math.max(0, Math.ceil((until - Date.now()) / 1000));
+      ledText.textContent = what + ' · retry in ' + left + 's (' + t.attempt + '/' + t.max + ')';
+    };
+    led.title = String(t.reason || '');
+    paint();
+    ledTimer = setInterval(paint, 1000);
+  };
+  const STREAM_TYPES = new Set(['stream_text', 'stream_thinking', 'tool', 'toolresult', 'substep', 'prompt', 'error', 'cancelled', 'idle', 'done']);
+
   addEventListener('message', (e) => {
     const m = e.data;
+    const throttled = m.type === 'throttle' || (m.type === 'substep' && m.ev && m.ev.type === 'throttle');
+    if (throttled) { setThrottle(m.type === 'throttle' ? m : m.ev); return; }
+    if (STREAM_TYPES.has(m.type)) clearThrottle();
     if (m.type === 'stream_text') streamAppend('assistant', m.text);
     else if (m.type === 'stream_thinking') streamAppend('thinking', m.text);
     else if (m.type === 'stream_ctx') setCtx(m.ctxPct);

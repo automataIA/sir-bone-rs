@@ -28,10 +28,10 @@ use sirbone::tui::{
     kb_single, load_boar, md_to_lines, out_preview_rows, render_prompt_dialog,
     render_scroll_indicators, running_tool_block, subagent_rows, thread_blank, thread_wrap,
     timeline_entry_lines, timeline_tree_parts, tool_box_row, tool_box_top, user_box, BoarAnim,
-    BrailleWidget, Palette, PromptUi, SubStep, KB_PANEL_W, PALETTES, THREAD_GUTTER, TIMELINE_W,
-    TIMELINE_W_MAX, TIMELINE_W_MIN,
+    BrailleWidget, Palette, PromptUi, SubStep, KB_PANEL_W, PALETTES, SOFT_AMBER, THREAD_GUTTER,
+    TIMELINE_W, TIMELINE_W_MAX, TIMELINE_W_MIN,
 };
-use sirbone::types::AgentEvent;
+use sirbone::types::{AgentEvent, Throttle};
 
 const SPINNER: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
@@ -464,6 +464,18 @@ fn build_events() -> Vec<(u64, MockEv)> {
         }),
     );
     at(6, MockEv::JobStart(1, "cargo bench --all"));
+    // Provider 429: the info bar shows the blinking amber LED + countdown
+    // until the next event (mirrors AgentEvent::Throttle in tui.rs).
+    at(
+        4,
+        MockEv::Agent(AgentEvent::Throttle(Throttle::Backoff {
+            attempt: 1,
+            max: 5,
+            secs: 5,
+            reason: "status 429 Too Many Requests".into(),
+        })),
+    );
+    at(90, MockEv::Agent(AgentEvent::TurnStart));
     for chunk in [
         "Benchmark running as **job #1** — you'll be notified here when it ",
         "finishes; meanwhile I'm free for other tasks (`/jobs` for details).\n",
@@ -1046,6 +1058,7 @@ struct MockApp {
     /// tool end / turn end, where the real agent would.
     steers: Vec<String>,
     jobs_running: Vec<(u32, String, Instant)>,
+    throttle: Option<(Throttle, Instant)>,
     tool_boxes: Vec<MockToolBox>,
     timeline: Vec<MockTimelineEntry>,
     timeline_area: Rect,
@@ -1125,6 +1138,7 @@ impl MockApp {
             queued_input: None,
             steers: Vec::new(),
             jobs_running: Vec::new(),
+            throttle: None,
             tool_boxes: Vec::new(),
             timeline: Vec::new(),
             timeline_area: Rect::default(),
@@ -1412,6 +1426,14 @@ impl MockApp {
 
     fn apply_agent(&mut self, ev: AgentEvent) {
         let p = self.palette;
+        self.throttle = match &ev {
+            AgentEvent::Throttle(t) => Some((t.clone(), Instant::now())),
+            AgentEvent::Subagent { event, .. } => match event.as_ref() {
+                AgentEvent::Throttle(t) => Some((t.clone(), Instant::now())),
+                _ => None,
+            },
+            _ => None,
+        };
         let step_end = matches!(ev, AgentEvent::ToolCallEnd { .. } | AgentEvent::TurnEnd);
         if step_end && !self.steers.is_empty() {
             let text = std::mem::take(&mut self.steers).join("\n\n");
@@ -1421,6 +1443,7 @@ impl MockApp {
             });
         }
         match ev {
+            AgentEvent::Throttle(_) => {}
             AgentEvent::TurnStart => {
                 self.status = MockStatus::Thinking;
                 self.thinking_tail.clear();
@@ -2293,6 +2316,23 @@ impl MockApp {
                     st(p.info, false),
                 ));
             }
+        }
+        // Held-back LLM request: blinking amber LED + countdown (mirrors tui.rs).
+        if let Some((t, since)) = &self.throttle {
+            let lit = since.elapsed().as_millis() / 500 % 2 == 0;
+            let mut t = t.clone();
+            if let Throttle::Backoff { secs, .. } = &mut t {
+                *secs = secs.saturating_sub(since.elapsed().as_secs());
+            }
+            spans.push(Span::styled("  ·  ", st(p.muted, false)));
+            spans.push(Span::styled(
+                if lit { "●" } else { "○" },
+                st(SOFT_AMBER, true),
+            ));
+            spans.push(Span::styled(
+                format!(" {}", t.label()),
+                st(SOFT_AMBER, false),
+            ));
         }
         f.render_widget(Paragraph::new(Line::from(spans)), area);
     }

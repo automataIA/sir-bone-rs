@@ -11,7 +11,10 @@ use futures::StreamExt;
 use tokio::select;
 use tokio_util::sync::CancellationToken;
 
-use super::{backoff_secs, json_u64, MAX_ATTEMPTS};
+use super::{
+    backoff_secs, backoff_wait, json_u64, rate_limit_backoff_secs, retry_after_secs, MAX_ATTEMPTS,
+    RETRY_AFTER_CAP_SECS,
+};
 
 pub struct AnthropicClient {
     http: reqwest::Client,
@@ -328,6 +331,14 @@ impl LlmClient for AnthropicClient {
         // `overloaded`/network stream-error events. Terminal: auth, bad request,
         // and quota/usage limits (short backoff can't help). On retry we re-emit
         // partial TextChunk events — cosmetic double-print in interactive mode.
+        let Some(_slot) = super::acquire_request_slot(events, cancel).await else {
+            return Ok(TurnResult {
+                assistant_message: Message::assistant(String::new()),
+                state: AgentState::Done,
+                usage,
+                tripped_rule: None,
+            });
+        };
         let mut attempt = 0u32;
         let outcome = loop {
             attempt += 1;
@@ -361,9 +372,9 @@ impl LlmClient for AnthropicClient {
                         "send failed, retrying: {}",
                         crate::ai::redact_secrets(&e.to_string())
                     );
-                    select! {
-                        _ = tokio::time::sleep(std::time::Duration::from_secs(backoff_secs(attempt))) => {}
-                        _ = cancel.cancelled() => break Outcome::Cancelled,
+                    let secs = backoff_secs(attempt);
+                    if !backoff_wait(events, cancel, attempt, secs, &e.to_string()).await {
+                        break Outcome::Cancelled;
                     }
                     continue;
                 }
@@ -382,11 +393,14 @@ impl LlmClient for AnthropicClient {
                         "Anthropic API error {status} (after {attempt} attempts): {body_text}"
                     ));
                 }
-                let secs = ra.unwrap_or_else(|| backoff_secs(attempt));
+                let secs = ra.unwrap_or_else(|| match status {
+                    429 => rate_limit_backoff_secs(attempt),
+                    _ => backoff_secs(attempt),
+                });
                 tracing::warn!(status, attempt, secs, "retrying after rate limit/overload");
-                select! {
-                    _ = tokio::time::sleep(std::time::Duration::from_secs(secs)) => {}
-                    _ = cancel.cancelled() => break Outcome::Cancelled,
+                let reason = format!("Anthropic API error {status}");
+                if !backoff_wait(events, cancel, attempt, secs, &reason).await {
+                    break Outcome::Cancelled;
                 }
                 continue;
             }
@@ -468,9 +482,9 @@ impl LlmClient for AnthropicClient {
                         "retrying after stream error: {}",
                         crate::ai::redact_secrets(&msg)
                     );
-                    select! {
-                        _ = tokio::time::sleep(std::time::Duration::from_secs(backoff_secs(attempt))) => {}
-                        _ = cancel.cancelled() => break Outcome::Cancelled,
+                    let secs = backoff_secs(attempt);
+                    if !backoff_wait(events, cancel, attempt, secs, &msg).await {
+                        break Outcome::Cancelled;
                     }
                     continue;
                 }
@@ -817,10 +831,6 @@ async fn handle_event(
     }
 }
 
-/// A `retry-after` longer than this signals a sustained limit (e.g. the quota
-/// window) — treat as terminal rather than sleeping on it.
-const RETRY_AFTER_CAP_SECS: u64 = 120;
-
 /// Loop outcome for a single send+stream attempt.
 enum Outcome {
     /// Stream completed; assemble the turn from the accumulators.
@@ -835,25 +845,6 @@ enum Outcome {
     Retry(String),
     /// Terminal failure; return the error.
     Fatal(anyhow::Error),
-}
-
-/// Parse the `retry-after` header: integer-seconds form first, then the
-/// RFC 7231 HTTP-date form (`Wed, 21 Oct 2026 07:28:00 GMT`) → seconds from now.
-/// Returning None on an unrecognized value lets the caller fall back to
-/// exponential backoff.
-fn retry_after_secs(resp: &reqwest::Response) -> Option<u64> {
-    let raw = resp
-        .headers()
-        .get(reqwest::header::RETRY_AFTER)?
-        .to_str()
-        .ok()?
-        .trim();
-    if let Ok(secs) = raw.parse::<u64>() {
-        return Some(secs);
-    }
-    let dt = chrono::DateTime::parse_from_rfc2822(raw).ok()?;
-    let secs = dt.signed_duration_since(chrono::Utc::now()).num_seconds();
-    Some(secs.max(0) as u64)
 }
 
 /// Whether a streamed `error` SSE event is worth retrying. Retryable: transient

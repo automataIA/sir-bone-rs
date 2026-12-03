@@ -43,6 +43,11 @@ const VARS: &[(&str, &str, bool)] = &[
         false,
     ),
     (
+        "SIRBONE_MAX_CONCURRENT_REQUESTS",
+        "Max LLM requests in flight; extra ones queue (default 2 on z.ai, uncapped elsewhere; 0 = no cap)",
+        false,
+    ),
+    (
         "SIRBONE_STREAM_IDLE_SECS",
         "Seconds of stream silence before a connection is declared stalled (default 90)",
         false,

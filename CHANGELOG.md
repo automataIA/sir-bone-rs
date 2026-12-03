@@ -11,6 +11,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Request queue and rate-limit feedback.** LLM requests from the main agent,
+  subagents and the classifier share a process-wide cap
+  (`--max-concurrent-requests` / `SIRBONE_MAX_CONCURRENT_REQUESTS`, VS Code
+  `sirbone.maxConcurrentRequests`; default 2 on z.ai/bigmodel, uncapped
+  elsewhere, 0 = no cap): extra requests wait in a queue instead of drawing a
+  429. Queueing and retry back-off are reported as a new `throttle` event
+  (stream-json `{"type":"throttle","kind":"queued"|"backoff",…}`) and shown as a
+  blinking amber/orange LED with a countdown in the TUI info bar and the VS Code
+  status bar. 429 retries now honor `retry-after` on OpenAI-compatible
+  endpoints and back off 5–60 s instead of 1–16 s; a `retry-after` over 120 s
+  fails fast. Log lines on a non-terminal stderr no longer carry ANSI escapes.
+
 - **Parallel subagents.** New `agent` tool: the model delegates self-contained
   tasks to child agents that run in parallel (up to 4) with the full tool set
   minus `agent`. The first subagent to write a file owns it; a parallel write to

@@ -195,6 +195,10 @@ pub enum AgentEvent {
         text: String,
         level: NoticeLevel,
     },
+    /// An LLM request is being held back, not failing: queued behind the
+    /// concurrency limit or backing off after a rate limit. Transient — a
+    /// frontend clears its indicator on the next non-`Throttle` event.
+    Throttle(Throttle),
     /// `used_tokens` is the full prompt size (uncached + cache reads/writes);
     /// `cached_tokens` is the slice of it served from the prompt cache at ~0.1×
     /// price — 0 across requests means a silent cache invalidator is at work.
@@ -246,6 +250,43 @@ pub struct TokenUsage {
 impl TokenUsage {
     pub fn total(&self) -> u64 {
         self.input as u64 + self.output as u64
+    }
+}
+
+/// Why an LLM request is waiting, see [`AgentEvent::Throttle`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum Throttle {
+    /// Waiting for a free request slot: `limit` requests already in flight.
+    Queued { limit: usize },
+    /// Backing off `secs` after failed attempt `attempt` of `max` (rate limit,
+    /// server error, network blip). `reason` is the redacted error text.
+    Backoff {
+        attempt: u32,
+        max: u32,
+        secs: u64,
+        reason: String,
+    },
+}
+
+impl Throttle {
+    /// One-line status text, shared by every frontend.
+    pub fn label(&self) -> String {
+        match self {
+            Self::Queued { limit } => format!("queued · {limit}/{limit} requests in flight"),
+            Self::Backoff {
+                attempt,
+                max,
+                secs,
+                reason,
+            } => {
+                let what = if reason.contains("429") {
+                    "rate limited"
+                } else {
+                    "provider error"
+                };
+                format!("{what} · retry in {secs}s ({attempt}/{max})")
+            }
+        }
     }
 }
 

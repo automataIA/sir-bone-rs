@@ -608,6 +608,9 @@ impl LlmClient for CodexClient {
         // token (server-side revocation the expiry check can't see).
         let mut refreshed = false;
         let mut attempt = 0u32;
+        let Some(_slot) = crate::ai::acquire_request_slot(events, cancel).await else {
+            return Ok(empty_turn());
+        };
         let response = loop {
             if cancel.is_cancelled() {
                 return Ok(empty_turn());
@@ -641,7 +644,9 @@ impl LlmClient for CodexClient {
                     if attempt < crate::ai::MAX_ATTEMPTS
                         && (status.as_u16() == 429 || status.is_server_error())
                     {
-                        backoff(attempt, cancel, &format!("codex HTTP {status}")).await;
+                        let rate_limited = status.as_u16() == 429;
+                        let reason = format!("codex HTTP {status}");
+                        backoff(events, cancel, attempt, rate_limited, &reason).await;
                         continue;
                     }
                     bail!(
@@ -650,7 +655,8 @@ impl LlmClient for CodexClient {
                     );
                 }
                 Err(error) if attempt < crate::ai::MAX_ATTEMPTS && retryable_network(&error) => {
-                    backoff(attempt, cancel, &format!("codex connection: {error}")).await;
+                    let reason = format!("codex connection: {error}");
+                    backoff(events, cancel, attempt, false, &reason).await;
                     continue;
                 }
                 Err(error) => return Err(error.into()),
@@ -767,15 +773,22 @@ fn retryable_network(error: &reqwest::Error) -> bool {
 
 /// Cancellable exponential backoff with the shared cap; announces on stderr
 /// markers like the other clients' retry paths.
-async fn backoff(attempt: u32, cancel: &CancellationToken, reason: &str) {
-    let secs = crate::ai::backoff_secs(attempt);
+async fn backoff(
+    events: &EventTx,
+    cancel: &CancellationToken,
+    attempt: u32,
+    rate_limited: bool,
+    reason: &str,
+) {
+    let secs = match rate_limited {
+        true => crate::ai::rate_limit_backoff_secs(attempt),
+        false => crate::ai::backoff_secs(attempt),
+    };
     if crate::ai::stderr_markers_enabled() {
         eprintln!("retry: {reason} — backing off {secs}s (attempt {attempt})");
     }
-    tokio::select! {
-        _ = tokio::time::sleep(std::time::Duration::from_secs(secs)) => {}
-        _ = cancel.cancelled() => {}
-    }
+    // A cancel during the wait is seen by the loop's `is_cancelled` check.
+    crate::ai::backoff_wait(events, cancel, attempt, secs, reason).await;
 }
 
 fn empty_turn() -> TurnResult {

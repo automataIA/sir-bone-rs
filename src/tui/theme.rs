@@ -217,11 +217,14 @@ fn contrast_ratio(a: Color, b: Color) -> f64 {
 
 /// Pastel, low-saturation status colour for context-window usage: green while
 /// there's headroom, amber approaching the 87.5% compaction line, red at/over it.
+/// Soft amber shared by "caution, not failure" indicators (ctx usage, throttle LED).
+pub const SOFT_AMBER: Color = Color::Rgb(0xd6, 0xb8, 0x7b);
+
 pub fn ctx_usage_color(pct: u8) -> Color {
     if pct >= 88 {
         Color::Rgb(0xd1, 0x8f, 0x8f) // soft red
     } else if pct >= 70 {
-        Color::Rgb(0xd6, 0xb8, 0x7b) // soft amber
+        SOFT_AMBER
     } else {
         Color::Rgb(0x8f, 0xbc, 0x8f) // soft green
     }

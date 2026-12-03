@@ -461,6 +461,7 @@ pub(super) struct App {
     pub(super) thread_active: bool, // rail open: agent output nests under current user msg
     pub(super) prompt: Option<super::widgets::PromptUi>, // pending user prompt (permission gate or ask_user question)
     pub(super) jobs_running: Vec<(u32, String, Duration, Option<f32>)>, // background jobs, polled each frame
+    pub(super) throttle: Option<(crate::types::Throttle, Instant)>, // LLM request queued / backing off; cleared by the next event
     pub(super) localize: bool, // run the localization pre-pass before each turn (Settings, `l`)
     pub(super) plan: bool,     // `/plan`: initialize a compact persistent task contract
     pub(super) oracle: bool,   // `/oracle`: post-Done test gate (loop + rollback)
@@ -639,6 +640,7 @@ impl App {
             thread_active: false,
             prompt: None,
             jobs_running: Vec::new(),
+            throttle: None,
             localize: std::env::var_os("SIRBONE_NO_LOCALIZE").is_none(),
             plan: meta.plan.unwrap_or(false),
             oracle: meta
@@ -1171,7 +1173,18 @@ impl App {
 
     fn push_agent(&mut self, ev: AgentEvent) {
         let p = self.palette;
+        // A held-back request (main agent or subagent) lights the info-bar LED;
+        // any other event means traffic is flowing again.
+        self.throttle = match &ev {
+            AgentEvent::Throttle(t) => Some((t.clone(), Instant::now())),
+            AgentEvent::Subagent { event, .. } => match event.as_ref() {
+                AgentEvent::Throttle(t) => Some((t.clone(), Instant::now())),
+                _ => None,
+            },
+            _ => None,
+        };
         match ev {
+            AgentEvent::Throttle(_) => {}
             AgentEvent::TurnStart => {
                 self.status = AgentStatus::LlmThinking;
                 self.thinking_tail.clear();

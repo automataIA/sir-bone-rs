@@ -119,6 +119,12 @@ struct Cli {
     #[arg(long, env = "SIRBONE_TEMPERATURE")]
     temperature: Option<f32>,
 
+    /// Max LLM requests in flight at once across the main agent, subagents and
+    /// the classifier; more wait in a queue. 0 = no cap. Unset: 2 on z.ai /
+    /// bigmodel (a third concurrent request gets 429), no cap elsewhere.
+    #[arg(long, env = "SIRBONE_MAX_CONCURRENT_REQUESTS")]
+    max_concurrent_requests: Option<usize>,
+
     /// Attach image file(s) to the first prompt (base64-encoded).
     #[arg(long = "image", value_name = "PATH")]
     images: Vec<PathBuf>,
@@ -800,6 +806,9 @@ async fn main() -> Result<()> {
                 // Local time (system zone + DST), not the default UTC.
                 .with_timer(tracing_subscriber::fmt::time::ChronoLocal::rfc_3339())
                 .with_writer(log_sink.clone())
+                // Escape codes only for a terminal: a front-end that captures
+                // stderr (VS Code) showed them raw.
+                .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()))
                 .with_filter(env_filter)
         });
         // Capture into tui-logger's buffer (F12 debug panel) and optionally print logs.
@@ -958,6 +967,7 @@ async fn main() -> Result<()> {
     let temperature = cli.temperature;
     let (client, provider, images_ok, client_for): (Arc<dyn LlmClient>, &str, bool, ClientFor) =
         if cli.codex {
+            sirbone::ai::set_request_limit(cli.max_concurrent_requests.unwrap_or(0));
             let client_for: ClientFor = Box::new(|m| Arc::new(CodexClient::new(m)));
             (
                 Arc::new(CodexClient::new(&model)),
@@ -972,6 +982,10 @@ async fn main() -> Result<()> {
             let images_ok = cli
                 .vision
                 .unwrap_or_else(|| sirbone::attachments::infer_vision(&base, &model));
+            sirbone::ai::set_request_limit(
+                cli.max_concurrent_requests
+                    .unwrap_or_else(|| sirbone::ai::default_request_limit(&base)),
+            );
             let c = AnthropicClient::new(&base, &key, &model).with_temperature(temperature);
             c.set_thinking_budget(cli.thinking_budget);
             let client_for: ClientFor = Box::new(move |m| {
@@ -982,6 +996,10 @@ async fn main() -> Result<()> {
             let base = cli
                 .base_url
                 .unwrap_or_else(|| "https://api.openai.com/v1".into());
+            sirbone::ai::set_request_limit(
+                cli.max_concurrent_requests
+                    .unwrap_or_else(|| sirbone::ai::default_request_limit(&base)),
+            );
             let c = OpenAiClient::new(&base, &key, &model).with_temperature(temperature);
             // GLM endpoints translate the dial into reasoning_effort; elsewhere
             // the stored budget is inert (never sent, not reported by the client).
@@ -1201,8 +1219,7 @@ async fn main() -> Result<()> {
         // and a terminal drag & drop both deliver a path, not pixels) — only on
         // a model that reads images, where attaching cannot invite a hallucination.
         if images_ok {
-            for s in sirbone::attachments::attach_named(&attach_dir, &prompt, &cwd, &mut attached)
-            {
+            for s in sirbone::attachments::attach_named(&attach_dir, &prompt, &cwd, &mut attached) {
                 eprintln!("warning: image not attached: {s}");
             }
         } else if !sirbone::attachments::image_paths_in(&prompt, &cwd).is_empty() {
@@ -2386,6 +2403,23 @@ fn stream_obj(ev: &AgentEvent) -> Option<serde_json::Value> {
         }
         Error(s) => serde_json::json!({ "type": "error", "text": s }),
         Notice { text, .. } => serde_json::json!({ "type": "notice", "text": text }),
+        Throttle(t) => {
+            let text = t.label();
+            match t {
+                sirbone::types::Throttle::Queued { limit } => {
+                    serde_json::json!({ "type": "throttle", "kind": "queued", "limit": limit, "text": text })
+                }
+                sirbone::types::Throttle::Backoff {
+                    attempt,
+                    max,
+                    secs,
+                    reason,
+                } => serde_json::json!({
+                    "type": "throttle", "kind": "backoff", "attempt": attempt, "max": max,
+                    "secs": secs, "reason": reason, "text": text,
+                }),
+            }
+        }
         Steered { text, interrupted } => {
             serde_json::json!({ "type": "steered", "text": text, "interrupted": interrupted })
         }
@@ -2456,6 +2490,7 @@ async fn render_events(
                 ev,
                 AgentEvent::TextChunk(_)
                     | AgentEvent::Notice { .. }
+                    | AgentEvent::Throttle(_)
                     | AgentEvent::Steered { .. }
                     | AgentEvent::Cancelled
                     | AgentEvent::TurnStart
@@ -2504,6 +2539,10 @@ async fn render_events(
                 }
             }
             AgentEvent::Notice { text, level } => r.notice(&text, level),
+            AgentEvent::Throttle(t) => r.notice(
+                &format!("⏳ {}", t.label()),
+                sirbone::types::NoticeLevel::Info,
+            ),
             AgentEvent::Steered { text, interrupted } => {
                 let how = if interrupted { "interrupted · " } else { "" };
                 r.notice(

@@ -6,6 +6,13 @@ pub use anthropic::AnthropicClient;
 pub use client::OpenAiClient;
 pub use codex::CodexClient;
 
+use std::sync::{Arc, OnceLock};
+
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio_util::sync::CancellationToken;
+
+use crate::types::{AgentEvent, EventTx, Throttle};
+
 /// Manual context-window override in tokens, for providers whose API doesn't
 /// expose it (Ollama OpenAI-compat, bare proxies).
 pub(crate) fn env_context_window() -> Option<u32> {
@@ -18,6 +25,114 @@ pub(crate) const MAX_ATTEMPTS: u32 = 5;
 /// Capped exponential backoff in seconds for a 1-based attempt: 1,2,4,8,16…≤30.
 pub(crate) fn backoff_secs(attempt: u32) -> u64 {
     (1u64 << attempt.saturating_sub(1).min(5)).min(30)
+}
+
+/// Backoff after a 429 without `retry-after`: 5,10,20,40,60s. A request-rate
+/// window outlasts the 1–16s of [`backoff_secs`], which burned all five
+/// attempts inside ~30s and then failed the turn.
+pub(crate) fn rate_limit_backoff_secs(attempt: u32) -> u64 {
+    (5u64 << attempt.saturating_sub(1).min(4)).min(60)
+}
+
+/// A `retry-after` longer than this signals a sustained limit (e.g. the quota
+/// window) — treat as terminal rather than sleeping on it.
+pub(crate) const RETRY_AFTER_CAP_SECS: u64 = 120;
+
+/// Parse the `retry-after` header: integer-seconds form first, then the
+/// RFC 7231 HTTP-date form (`Wed, 21 Oct 2026 07:28:00 GMT`) → seconds from now.
+/// Returning None on an unrecognized value lets the caller fall back to
+/// exponential backoff.
+pub(crate) fn retry_after_secs(resp: &reqwest::Response) -> Option<u64> {
+    let raw = resp
+        .headers()
+        .get(reqwest::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim();
+    if let Ok(secs) = raw.parse::<u64>() {
+        return Some(secs);
+    }
+    let dt = chrono::DateTime::parse_from_rfc2822(raw).ok()?;
+    let secs = dt.signed_duration_since(chrono::Utc::now()).num_seconds();
+    Some(secs.max(0) as u64)
+}
+
+/// Tell the frontends a retry is coming, then sleep `secs`. False = the user
+/// cancelled during the wait.
+pub(crate) async fn backoff_wait(
+    events: &EventTx,
+    cancel: &CancellationToken,
+    attempt: u32,
+    secs: u64,
+    reason: &str,
+) -> bool {
+    let throttle = Throttle::Backoff {
+        attempt,
+        max: MAX_ATTEMPTS,
+        secs,
+        reason: redact_secrets(reason),
+    };
+    events.send(AgentEvent::Throttle(throttle)).await.ok();
+    tokio::select! {
+        _ = tokio::time::sleep(std::time::Duration::from_secs(secs)) => true,
+        _ = cancel.cancelled() => false,
+    }
+}
+
+/// Process-wide cap on in-flight LLM requests (main agent, subagents,
+/// classifier and compaction all share it), with the cap for display.
+static REQUEST_GATE: OnceLock<(Arc<Semaphore>, usize)> = OnceLock::new();
+
+/// Install the request cap once at startup; 0 = uncapped. Later calls are no-ops.
+pub fn set_request_limit(limit: usize) {
+    if limit > 0 {
+        let _ = REQUEST_GATE.set((Arc::new(Semaphore::new(limit)), limit));
+    }
+}
+
+/// Default cap for an endpoint when none is configured: z.ai/bigmodel answer
+/// a third concurrent request with 429 (code 1302), so cap at 2 there;
+/// elsewhere uncapped.
+pub fn default_request_limit(base_url: &str) -> usize {
+    if is_zai_host(base_url) {
+        2
+    } else {
+        0
+    }
+}
+
+/// A held request slot; dropping it frees the slot for the next queued request.
+pub(crate) struct RequestSlot(#[allow(dead_code)] Option<OwnedSemaphorePermit>);
+
+/// Wait for a free request slot, telling the frontends when the request has to
+/// queue. Hold the slot until the response stream ends. None = cancelled
+/// while queued.
+pub(crate) async fn acquire_request_slot(
+    events: &EventTx,
+    cancel: &CancellationToken,
+) -> Option<RequestSlot> {
+    match REQUEST_GATE.get() {
+        Some((gate, limit)) => acquire_from(gate, *limit, events, cancel).await,
+        None => Some(RequestSlot(None)),
+    }
+}
+
+async fn acquire_from(
+    gate: &Arc<Semaphore>,
+    limit: usize,
+    events: &EventTx,
+    cancel: &CancellationToken,
+) -> Option<RequestSlot> {
+    if let Ok(permit) = gate.clone().try_acquire_owned() {
+        return Some(RequestSlot(Some(permit)));
+    }
+    let throttle = Throttle::Queued { limit };
+    events.send(AgentEvent::Throttle(throttle)).await.ok();
+    tokio::select! {
+        // The semaphore is never closed; if it were, go ahead uncapped.
+        permit = gate.clone().acquire_owned() => Some(RequestSlot(permit.ok())),
+        _ = cancel.cancelled() => None,
+    }
 }
 
 /// Seconds of stream silence after which a connection is declared stalled.
@@ -75,9 +190,11 @@ pub(crate) fn json_u64(v: &serde_json::Value) -> Option<u64> {
 /// an OpenRouter-style prefixed id (`z-ai/glm-5.2`) is caught too.
 pub(crate) fn is_glm(base_url: &str, model: &str) -> bool {
     let model = model.to_ascii_lowercase();
-    if model.starts_with("glm") || model.contains("/glm") {
-        return true;
-    }
+    model.starts_with("glm") || model.contains("/glm") || is_zai_host(base_url)
+}
+
+/// True for the z.ai / bigmodel API hosts.
+fn is_zai_host(base_url: &str) -> bool {
     let host = url::Url::parse(base_url)
         .ok()
         .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
@@ -162,6 +279,86 @@ pub fn is_context_overflow(error: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rate_limit_backoff_outlasts_a_request_window() {
+        let secs: Vec<u64> = (1..=6).map(rate_limit_backoff_secs).collect();
+        assert_eq!(secs, [5, 10, 20, 40, 60, 60]);
+    }
+
+    #[test]
+    fn zai_hosts_default_to_two_requests_in_flight() {
+        assert_eq!(
+            default_request_limit("https://api.z.ai/api/coding/paas/v4"),
+            2
+        );
+        assert_eq!(
+            default_request_limit("https://open.bigmodel.cn/api/paas/v4"),
+            2
+        );
+        assert_eq!(default_request_limit("https://api.openai.com/v1"), 0);
+        assert_eq!(default_request_limit("https://api.anthropic.com"), 0);
+    }
+
+    #[tokio::test]
+    async fn third_request_queues_until_a_slot_frees() {
+        let gate = Arc::new(Semaphore::new(2));
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let cancel = CancellationToken::new();
+        let a = acquire_from(&gate, 2, &tx, &cancel).await.expect("slot a");
+        let _b = acquire_from(&gate, 2, &tx, &cancel).await.expect("slot b");
+        assert!(
+            rx.try_recv().is_err(),
+            "free slots must not announce a queue"
+        );
+
+        let (gate2, tx2, cancel2) = (gate.clone(), tx.clone(), cancel.clone());
+        let third =
+            tokio::spawn(async move { acquire_from(&gate2, 2, &tx2, &cancel2).await.is_some() });
+        let ev = rx.recv().await.expect("queued event");
+        assert!(matches!(
+            ev,
+            AgentEvent::Throttle(Throttle::Queued { limit: 2 })
+        ));
+        assert!(!third.is_finished());
+        drop(a);
+        assert!(
+            third.await.expect("join"),
+            "freed slot goes to the queued request"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancel_while_queued_gives_up_the_wait() {
+        let gate = Arc::new(Semaphore::new(1));
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let cancel = CancellationToken::new();
+        let _held = acquire_from(&gate, 1, &tx, &cancel).await.expect("slot");
+        cancel.cancel();
+        assert!(acquire_from(&gate, 1, &tx, &cancel).await.is_none());
+    }
+
+    #[test]
+    fn throttle_labels_name_the_cause() {
+        assert_eq!(
+            Throttle::Queued { limit: 2 }.label(),
+            "queued · 2/2 requests in flight"
+        );
+        let backoff = |reason: &str| Throttle::Backoff {
+            attempt: 2,
+            max: 5,
+            secs: 10,
+            reason: reason.into(),
+        };
+        assert_eq!(
+            backoff("status 429 Too Many Requests").label(),
+            "rate limited · retry in 10s (2/5)"
+        );
+        assert_eq!(
+            backoff("503 Service Unavailable").label(),
+            "provider error · retry in 10s (2/5)"
+        );
+    }
 
     #[test]
     fn redact_replaces_every_occurrence_of_each_secret() {

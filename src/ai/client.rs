@@ -27,7 +27,10 @@ use futures::StreamExt;
 use tokio::select;
 use tokio_util::sync::CancellationToken;
 
-use super::{backoff_secs, json_u64, MAX_ATTEMPTS};
+use super::{
+    backoff_secs, backoff_wait, json_u64, rate_limit_backoff_secs, MAX_ATTEMPTS,
+    RETRY_AFTER_CAP_SECS,
+};
 
 pub struct OpenAiClient {
     inner: Client<OpenAIConfig>,
@@ -499,6 +502,15 @@ impl LlmClient for OpenAiClient {
             req.tools = Some(tools);
         }
 
+        let empty_turn = || TurnResult {
+            assistant_message: Message::assistant(String::new()),
+            state: AgentState::Done,
+            usage: crate::types::TokenUsage::default(),
+            tripped_rule: None,
+        };
+        let Some(_slot) = super::acquire_request_slot(events, cancel).await else {
+            return Ok(empty_turn());
+        };
         let mut stream = {
             let mut attempt = 0u32;
             // Same wire request `Chat::create_stream` sends (it sets stream=true
@@ -516,11 +528,13 @@ impl LlmClient for OpenAiClient {
                     .bearer_auth(&self.api_key)
                     .json(&req)
                     .send();
+                let mut retry_after = None;
                 let opened: Result<reqwest::Response, OpenAIError> = select! {
                     r = sent => match r {
                         Ok(resp) if resp.status().is_success() => Ok(resp),
                         Ok(resp) => {
                             let status = resp.status();
+                            retry_after = super::retry_after_secs(&resp);
                             let text = resp.text().await.unwrap_or_default();
                             // Normalize every failure into ApiError so the existing
                             // 429/5xx retry classification also covers bodies that
@@ -541,28 +555,29 @@ impl LlmClient for OpenAiClient {
                         }
                         Err(e) => Err(OpenAIError::Reqwest(e)),
                     },
-                    _ = cancel.cancelled() => {
-                        return Ok(TurnResult {
-                            assistant_message: Message::assistant(String::new()),
-                            state: AgentState::Done,
-                            usage: crate::types::TokenUsage::default(),
-                            tripped_rule: None,
-                        });
-                    }
+                    _ = cancel.cancelled() => return Ok(empty_turn()),
                 };
                 match opened {
                     Ok(resp) => {
                         break sse_stream(resp.bytes_stream(), crate::ai::stream_idle_secs())
                     }
                     Err(e) => {
-                        if !is_retryable(&e) || attempt >= MAX_ATTEMPTS {
+                        // A long retry-after is a sustained limit (quota window):
+                        // fail fast instead of sitting on it.
+                        let sustained = retry_after.is_some_and(|s| s > RETRY_AFTER_CAP_SECS);
+                        if !is_retryable(&e) || sustained || attempt >= MAX_ATTEMPTS {
                             events
                                 .send(AgentEvent::Error(crate::ai::redact_secrets(&e.to_string())))
                                 .await
                                 .ok();
                             return Err(e.into());
                         }
-                        let secs = backoff_secs(attempt);
+                        let secs = retry_after.unwrap_or_else(|| match &e {
+                            OpenAIError::ApiError(r) if r.status_code.as_u16() == 429 => {
+                                rate_limit_backoff_secs(attempt)
+                            }
+                            _ => backoff_secs(attempt),
+                        });
                         tracing::warn!(attempt, secs, error = %crate::ai::redact_secrets(&e.to_string()), "retrying OpenAI API call");
                         // Progress for a driving process (the game): the open
                         // phase failed and a retry is coming — not a hang.
@@ -574,16 +589,8 @@ impl LlmClient for OpenAiClient {
                         }
                         // Cancellable backoff: Ctrl-C during the wait ends cleanly
                         // rather than after the full sleep.
-                        select! {
-                            _ = tokio::time::sleep(std::time::Duration::from_secs(secs)) => {}
-                            _ = cancel.cancelled() => {
-                                return Ok(TurnResult {
-                                    assistant_message: Message::assistant(String::new()),
-                                    state: AgentState::Done,
-                                    usage: crate::types::TokenUsage::default(),
-                                    tripped_rule: None,
-                                });
-                            }
+                        if !backoff_wait(events, cancel, attempt, secs, &e.to_string()).await {
+                            return Ok(empty_turn());
                         }
                     }
                 }
@@ -1168,6 +1175,69 @@ mod tests {
         while rx.recv().await.is_some() {}
         assert!(r.is_err());
         mock.assert_calls_async(1).await;
+    }
+
+    /// Runs one turn against a server that always answers 429 with the given
+    /// `retry-after`; returns the turn result, request count and events.
+    async fn turn_against_429(retry_after: &str) -> (bool, usize, Vec<AgentEvent>) {
+        init_crypto();
+        let server = MockServer::start_async().await;
+        let mock = server
+            .mock_async(|when, then| {
+                when.method(POST).path("/chat/completions");
+                then.status(429)
+                    .header("retry-after", retry_after)
+                    .json_body(json!({"error": {"message": "Rate limit reached for requests", "code": "1302"}}));
+            })
+            .await;
+        let client = OpenAiClient::new(&server.base_url(), "k", "m");
+        let (tx, mut rx) = mpsc::channel(64);
+        let r = client
+            .run_turn(
+                &[&Message::user("hi")],
+                &ToolRegistry::new(),
+                &tx,
+                &CancellationToken::new(),
+            )
+            .await;
+        drop(tx);
+        let mut events = Vec::new();
+        while let Some(ev) = rx.recv().await {
+            events.push(ev);
+        }
+        (r.is_ok(), mock.calls_async().await, events)
+    }
+
+    #[tokio::test]
+    async fn rate_limit_retries_honor_retry_after_and_tell_the_ui() {
+        let (ok, calls, events) = turn_against_429("0").await;
+        assert!(!ok);
+        assert_eq!(calls, MAX_ATTEMPTS as usize);
+        let waits: Vec<(u32, u64)> = events
+            .iter()
+            .filter_map(|e| match e {
+                AgentEvent::Throttle(crate::types::Throttle::Backoff {
+                    attempt,
+                    secs,
+                    reason,
+                    ..
+                }) => {
+                    assert!(reason.contains("429"), "{reason}");
+                    Some((*attempt, *secs))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(waits, [(1, 0), (2, 0), (3, 0), (4, 0)]);
+        assert!(matches!(events.last(), Some(AgentEvent::Error(_))));
+    }
+
+    #[tokio::test]
+    async fn long_retry_after_fails_fast() {
+        let (ok, calls, events) = turn_against_429("3600").await;
+        assert!(!ok);
+        assert_eq!(calls, 1, "a sustained limit must not be slept on");
+        assert!(!events.iter().any(|e| matches!(e, AgentEvent::Throttle(_))));
     }
 
     #[tokio::test]
