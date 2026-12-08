@@ -86,7 +86,7 @@ const VARS: &[(&str, &str, bool)] = &[
     ),
     (
         "SIRBONE_VISION",
-        "1/0 = the endpoint does/doesn't read images, overriding the provider+model guess (same as --vision)",
+        "1/0 = the model does/doesn't read images, skipping the live probe (same as --vision)",
         false,
     ),
     (

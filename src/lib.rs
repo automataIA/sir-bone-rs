@@ -32,6 +32,7 @@ pub mod tools;
 pub mod tui;
 pub mod types;
 pub mod verification_setup;
+pub mod vision;
 
 /// Version string shown by `--version` and `sirbone doctor`. A `bench_bypass`
 /// build is a different product — it has no permission gate — so it says so

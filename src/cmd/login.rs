@@ -271,7 +271,7 @@ pub async fn list_models_for(provider: &str, base: Option<&str>) -> Result<()> {
         Ok(Err(e)) => anyhow::bail!("{}", redact_secrets(&e.to_string())),
         Err(_) => anyhow::bail!("timeout: endpoint unreachable"),
     };
-    for m in models {
+    for m in sirbone::config::filter_models(&base, models) {
         println!("{m}");
     }
     Ok(())

@@ -178,11 +178,28 @@ impl App {
             .map(|t0| format!(" {}", fmt_elapsed(t0.elapsed())))
             .unwrap_or_default();
         let busy_line = |label: &str| {
-            Line::from(vec![
+            let mut spans = vec![
                 Span::styled(format!(" {sp} "), styled(p.accent, false)),
                 Span::styled(format!("{label}…{busy_for}"), styled(p.fg, false)),
                 Span::styled("   Esc cancel", styled(p.muted, false)),
-            ])
+            ];
+            // Background-job LED: blinking ⚙ next to the busy spinner, so a
+            // running job is visible even when the info bar is not watched.
+            if !self.jobs_running.is_empty() {
+                let lit = (self.spinner_tick / 6).is_multiple_of(2);
+                let n = self.jobs_running.len();
+                let text = if n == 1 {
+                    "⚙ bg".to_string()
+                } else {
+                    format!("⚙ bg×{n}")
+                };
+                spans.push(Span::styled(
+                    format!("   {} {text}", if lit { "●" } else { "○" }),
+                    styled(p.info, true),
+                ));
+            }
+            spans.push(Span::styled("   Esc cancel", styled(p.muted, false)));
+            Line::from(spans)
         };
         let left_line = match &self.status {
             AgentStatus::Idle => {
@@ -259,8 +276,16 @@ impl App {
         let inner_w = input_area.width.saturating_sub(2) as usize;
         let input_skip = self.cursor_pos.saturating_sub(inner_w.saturating_sub(1));
         let input_visible: String = self.input.chars().skip(input_skip).take(inner_w).collect();
+        // Empty idle input: the next-prompt suggestion as ghost text (Tab takes it).
+        let input_span = match &self.suggestion {
+            Some(s) if self.input.is_empty() && !self.busy => {
+                let ghost: String = format!("{s}  ⇥ Tab").chars().take(inner_w).collect();
+                Span::styled(ghost, styled(p.muted, false))
+            }
+            _ => Span::styled(input_visible, Style::default().fg(p.fg)),
+        };
         f.render_widget(
-            Paragraph::new(Span::styled(input_visible, Style::default().fg(p.fg))).block(
+            Paragraph::new(input_span).block(
                 Block::default()
                     .borders(Borders::ALL)
                     .border_type(BorderType::Rounded)

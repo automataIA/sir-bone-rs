@@ -22,6 +22,7 @@ mod policy;
 mod state;
 mod steer;
 pub mod subagent;
+pub mod suggest;
 mod tokens;
 
 pub use compact::compact;

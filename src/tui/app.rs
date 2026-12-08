@@ -379,6 +379,14 @@ pub(super) struct App {
     pub(super) input: String,
     pub(super) cursor_pos: usize,
     pub(super) queued_input: Option<String>,
+    /// Next-prompt suggestion shown as ghost text while the input is empty; Tab
+    /// accepts it (opt-in, see `crate::agent::suggest`).
+    pub(super) suggestion: Option<String>,
+    /// The in-flight suggestion request and its cancel token.
+    pub(super) suggest_task: Option<(
+        tokio::task::JoinHandle<Option<String>>,
+        tokio_util::sync::CancellationToken,
+    )>,
     /// Background-job wake messages (see `run::wake_message`) waiting for the
     /// agent to go idle; separate from `queued_input` so a user's queued
     /// follow-up is never clobbered. Drained as one combined turn.
@@ -577,6 +585,8 @@ impl App {
             input: String::new(),
             cursor_pos: 0,
             queued_input: None,
+            suggestion: None,
+            suggest_task: None,
             pending_wakes: Vec::new(),
             steer_pending: 0,
             steering: Default::default(),
@@ -767,6 +777,16 @@ impl App {
         self.auto_scroll = true;
         self.thread_active = false;
         self.attachments.clear();
+        self.drop_suggestion();
+    }
+
+    /// Abort any in-flight suggestion request and hide the current one.
+    pub(super) fn drop_suggestion(&mut self) {
+        if let Some((task, ct)) = self.suggest_task.take() {
+            ct.cancel();
+            task.abort();
+        }
+        self.suggestion = None;
     }
 
     /// Register a real prompt send against the persisted account-wide quota
@@ -806,10 +826,8 @@ impl App {
         let label = format!("image_{}", self.attachments.len() + 1);
         let line = match crate::attachments::from_clipboard(&self.attach_dir, label) {
             Ok(att) => {
-                let mut msg = format!("📎 {}", att.describe());
-                if !crate::attachments::vision_supported() {
-                    msg.push_str(&format!(" — {}", crate::attachments::NO_VISION_WARNING));
-                }
+                // Whether the model reads it is checked when the turn goes out.
+                let msg = format!("📎 {}", att.describe());
                 self.attachments.push(att);
                 msg
             }

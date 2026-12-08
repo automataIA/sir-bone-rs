@@ -87,7 +87,11 @@
         },
         "sirbone.permissionMode": {
           "type": "string",
-          "enum": ["workspace", "full-access", "read-only"],
+          "enum": [
+            "workspace",
+            "full-access",
+            "read-only"
+          ],
           "enumDescriptions": [
             "Edits inside the workspace run freely; writes elsewhere and destructive commands ask.",
             "No questions for anything the workspace snapshot can roll back. Still asks for git push, deleting ignored files or .git, protected config, and your soft_deny rules.",
@@ -117,7 +121,10 @@
           "markdownDescription": "Model id to use for this workspace. Empty keeps the project's last model / provider default. Passed as `SIRBONE_MODEL`."
         },
         "sirbone.maxConcurrentRequests": {
-          "type": ["number", "null"],
+          "type": [
+            "number",
+            "null"
+          ],
           "default": null,
           "minimum": 0,
           "markdownDescription": "Max LLM requests in flight at once (main agent + subagents); extra ones wait in a queue and the ring around the send button turns orange. Empty = automatic: 2 on z.ai / bigmodel (a third concurrent request gets HTTP 429), no cap elsewhere. `0` = no cap. Passed as `SIRBONE_MAX_CONCURRENT_REQUESTS`."
@@ -186,6 +193,22 @@
           "type": "boolean",
           "default": false,
           "markdownDescription": "Add a 'You Aren't Gonna Need It' clause to the prompt to discourage speculative code. Opt-in. On sets `SIRBONE_YAGNI`."
+        },
+        "sirbone.models.allow": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "markdownDescription": "Filter the model picker to ids containing any of these substrings (case-insensitive). Empty = no filter. Applies on top of built-in plan allowlists (e.g. z.ai GLM Coding Plan already limits the list to GLM-5.4/GLM-5.3/GLM-5.3-Flash)."
+        },
+        "sirbone.models.drop": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "markdownDescription": "Hide model ids containing any of these substrings (case-insensitive) from the model picker. Applied after `sirbone.models.allow`."
         }
       }
     }

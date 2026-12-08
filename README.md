@@ -1,4 +1,4 @@
-<h1 align="center">Sir Bone — Rust</h1>
+<h1 align="center" style="border-bottom: none; margin-bottom: 0; padding-bottom: 3px; font-weight: bold;">SirBone</h1><h3 align="center" style="margin-top: 0;"><i>« Supervised Coding Agent »</i></h4>
 
 <img src="logos/sirbone.webp" align="center" />
 

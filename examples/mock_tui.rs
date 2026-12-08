@@ -1054,6 +1054,8 @@ struct MockApp {
     history_idx: Option<usize>,
     history_stash: String,
     queued_input: Option<String>,
+    /// Ghost-text next-prompt suggestion (mirrors tui.rs; canned here).
+    suggestion: Option<String>,
     /// Mid-run messages (Enter while busy); the mock delivers them at the next
     /// tool end / turn end, where the real agent would.
     steers: Vec<String>,
@@ -1136,6 +1138,7 @@ impl MockApp {
             history_idx: None,
             history_stash: String::new(),
             queued_input: None,
+            suggestion: None,
             steers: Vec::new(),
             jobs_running: Vec::new(),
             throttle: None,
@@ -1269,6 +1272,7 @@ impl MockApp {
                     is_user: true,
                 });
                 self.busy = true;
+                self.suggestion = None;
                 if !self.replaying {
                     self.busy_since = Some(Instant::now());
                 }
@@ -1456,6 +1460,7 @@ impl MockApp {
                 self.status = MockStatus::Idle;
                 self.busy = false;
                 self.busy_since = None;
+                self.suggestion = Some("run the tests".into());
             }
             AgentEvent::ToolCallStart { name, .. } => {
                 self.flush_pending();
@@ -1971,11 +1976,28 @@ impl MockApp {
             .map(|t0| format!(" {}", fmt_elapsed(t0.elapsed())))
             .unwrap_or_default();
         let busy_line = |label: &str| {
-            Line::from(vec![
+            let mut spans = vec![
                 Span::styled(format!(" {sp} "), st(p.accent, false)),
                 Span::styled(format!("{label}…{busy_for}"), st(p.fg, false)),
                 Span::styled("   Esc cancel", st(p.muted, false)),
-            ])
+            ];
+            // Background-job LED (mirrors tui.rs): blinking ⚙ next to the busy
+            // spinner, so a running job is visible even off the info bar.
+            if !self.jobs_running.is_empty() {
+                let lit = (self.spinner_tick / 6).is_multiple_of(2);
+                let n = self.jobs_running.len();
+                let text = if n == 1 {
+                    "⚙ bg".to_string()
+                } else {
+                    format!("⚙ bg×{n}")
+                };
+                spans.push(Span::styled(
+                    format!("   {} {text}", if lit { "●" } else { "○" }),
+                    st(p.info, true),
+                ));
+            }
+            spans.push(Span::styled("   Esc cancel", st(p.muted, false)));
+            Line::from(spans)
         };
         let left_line = if self.busy {
             match &self.status {
@@ -2051,8 +2073,15 @@ impl MockApp {
         let n_chars = self.input.chars().count();
         let input_skip = n_chars.saturating_sub(inner_w.saturating_sub(1));
         let input_visible: String = self.input.chars().skip(input_skip).take(inner_w).collect();
+        let input_span = match &self.suggestion {
+            Some(s) if self.input.is_empty() && !self.busy => {
+                let ghost: String = format!("{s}  ⇥ Tab").chars().take(inner_w).collect();
+                Span::styled(ghost, st(p.muted, false))
+            }
+            _ => Span::styled(input_visible, Style::default().fg(p.fg)),
+        };
         f.render_widget(
-            Paragraph::new(Span::styled(input_visible, Style::default().fg(p.fg))).block(
+            Paragraph::new(input_span).block(
                 Block::default()
                     .borders(Borders::ALL)
                     .border_type(BorderType::Rounded)
@@ -2928,6 +2957,13 @@ fn run(
                                     if key.modifiers.contains(KeyModifiers::CONTROL) =>
                                 {
                                     app.attach_from_clipboard();
+                                }
+                                (KeyCode::Tab, false)
+                                    if app.focus == Focus::Input
+                                        && app.input.is_empty()
+                                        && app.suggestion.is_some() =>
+                                {
+                                    app.input = app.suggestion.take().unwrap_or_default();
                                 }
                                 (KeyCode::Tab, _) | (KeyCode::BackTab, _) => {
                                     app.focus = if app.focus == Focus::Input {

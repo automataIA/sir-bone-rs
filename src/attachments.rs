@@ -9,14 +9,12 @@
 //! not in `/tmp` either — sessions are resumable, so the file has to outlive the
 //! boot that created it.
 //!
-//! Whether the model can actually *see* the image is a mechanical property of the
-//! endpoint, not something the prompt negotiates: `set_vision_supported` records
-//! what `main` resolved — inferred for Anthropic, declared with `--vision` on an
-//! OpenAI-compatible endpoint — and every front-end warns off the same fact.
+//! Whether the model can actually *see* the image is measured, not negotiated by
+//! the prompt: [`crate::vision::supported`] probes the live endpoint the first
+//! time an image is about to go out, and every front-end warns off that verdict.
 
 use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
 
 use anyhow::{bail, Context as _, Result};
 
@@ -27,56 +25,10 @@ use crate::types::ContentBlock;
 /// of megabytes.
 const MAX_BYTES: usize = 5 * 1024 * 1024;
 
-static VISION_SUPPORTED: OnceLock<bool> = OnceLock::new();
-
-/// Record whether the active endpoint really reads images (resolved in `main`
-/// from the provider and base URL). First write wins.
-pub fn set_vision_supported(ok: bool) {
-    let _ = VISION_SUPPORTED.set(ok);
-}
-
-/// True when the active endpoint reads images. Defaults to `false`, so a caller
-/// that never resolved a provider warns instead of promising vision.
-pub fn vision_supported() -> bool {
-    *VISION_SUPPORTED.get().unwrap_or(&false)
-}
-
 /// The warning shown when an image is attached to an endpoint that ignores it.
 pub const NO_VISION_WARNING: &str =
-    "attached, but the active model is not known to read images — it may ignore or \
-     hallucinate it; set SIRBONE_VISION=1 (or --vision) if this endpoint does read images";
-
-/// Whether `model` behind `base_url` reads images, when nothing was declared.
-///
-/// Only cases verified against the live endpoint are inferred; everything else
-/// is `false` and left to `SIRBONE_VISION`. The official Anthropic API reads
-/// images. On z.ai (its OpenAI and Anthropic surfaces, Coding Plan included)
-/// the GLM vision family does — the `…v` models (`glm-4.6v`, `glm-5v-turbo`)
-/// and the natively multimodal `glm-5.3-flash` — while the text GLMs accept the
-/// block and hallucinate, which is why this is decided per model.
-pub fn infer_vision(base_url: &str, model: &str) -> bool {
-    let Some(host) = url::Url::parse(base_url)
-        .ok()
-        .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
-    else {
-        return false;
-    };
-    // Match the host, not a substring, so a proxy whose name merely contains a
-    // known domain doesn't inherit its capability.
-    let on = |domain: &str| host == domain || host.ends_with(&format!(".{domain}"));
-    if on("api.anthropic.com") {
-        return true;
-    }
-    if !(on("z.ai") || on("bigmodel.cn")) {
-        return false;
-    }
-    let m = model.to_ascii_lowercase();
-    let version = m
-        .strip_prefix("glm-")
-        .and_then(|rest| rest.split('-').next())
-        .unwrap_or("");
-    version.ends_with('v') || m.starts_with("glm-5.3-flash")
-}
+    "the active model did not read a probe image, so it would ignore or hallucinate \
+     this one; set SIRBONE_VISION=1 (or --vision) if it does read images";
 
 /// One stored image, owned by the session that ingested it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -399,32 +351,6 @@ mod tests {
         let att = save_rgba(tmp.path(), "image_1", 1, 1, &[1, 2, 3, 4]).expect("save");
         std::fs::remove_file(&att.path).expect("remove");
         assert!(user_content(&[att], "q".into()).is_err());
-    }
-
-    #[test]
-    fn vision_is_inferred_only_for_verified_endpoints_and_models() {
-        let cases = [
-            ("https://api.anthropic.com", "claude-opus-4-7", true),
-            (
-                "https://api.anthropic.com.evil.io",
-                "claude-opus-4-7",
-                false,
-            ),
-            ("https://api.z.ai/api/paas/v4", "glm-5.3-flash", true),
-            ("https://api.z.ai/api/coding/paas/v4", "GLM-5.3-Flash", true),
-            ("https://api.z.ai/api/anthropic", "glm-5.3-flash", true),
-            ("https://api.z.ai/api/paas/v4", "glm-4.6v", true),
-            ("https://api.z.ai/api/paas/v4", "glm-5v-turbo", true),
-            ("https://open.bigmodel.cn/api/paas/v4", "glm-4.5v", true),
-            ("https://api.z.ai/api/paas/v4", "glm-5.2", false),
-            ("https://api.z.ai/api/paas/v4", "glm-5.1-air", false),
-            ("https://notz.ai/v1", "glm-5.3-flash", false),
-            ("http://localhost:8080/v1", "glm-5.3-flash", false),
-            ("https://api.openai.com/v1", "gpt-4o", false),
-        ];
-        for (base, model, want) in cases {
-            assert_eq!(infer_vision(base, model), want, "{base} {model}");
-        }
     }
 
     #[test]

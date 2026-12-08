@@ -48,7 +48,7 @@ mod cmd;
         sirbone --repl                            interactive REPL\n  \
         sirbone -c \"follow-up\"                    resume the most recent session\n  \
         sirbone --thinking-budget 10000 \"...\"     extended thinking\n  \
-        sirbone --image shot.png \"what's wrong?\"  image input (Anthropic; --vision elsewhere)\n  \
+        sirbone --image shot.png \"what's wrong?\"  image input (vision probed on first use)\n  \
         sirbone --completions zsh > _sirbone      generate shell completions"
 )]
 struct Cli {
@@ -130,8 +130,9 @@ struct Cli {
     images: Vec<PathBuf>,
 
     /// Declare whether the active model reads images, on any provider. Unset,
-    /// it is inferred (official Anthropic API, z.ai GLM vision models); `--vision`
-    /// or `=1` forces it on (llama-server with --mmproj, OpenRouter, …), `=0` off.
+    /// it is probed on the live endpoint the first time an image goes out and
+    /// the verdict cached in ~/.sirbone/vision.json; `--vision` or `=1` forces
+    /// it on, `=0` off, both without a probe.
     #[arg(
         long,
         env = "SIRBONE_VISION",
@@ -956,10 +957,6 @@ async fn main() -> Result<()> {
         meta.model = Some(model.clone());
         let _ = sirbone::project_store::save_meta(&cwd, &mut meta);
     }
-    // `images_ok`: what the user declared with `--vision`/`SIRBONE_VISION` wins;
-    // otherwise `attachments::infer_vision` decides from the endpoint and model.
-    // No endpoint advertises vision, and a blind model accepts the image block
-    // and hallucinates, so an unknown pairing stays `false` rather than guessed.
     if cli.codex && cli.temperature.is_some() {
         bail!("--temperature is not supported with --codex (Codex CLI owns sampling)");
     }
@@ -967,36 +964,36 @@ async fn main() -> Result<()> {
     // provider/endpoint/key — no thinking budget: children are the cheap path.
     use sirbone::agent::subagent::ClientFor;
     let temperature = cli.temperature;
-    let (client, provider, images_ok, client_for): (Arc<dyn LlmClient>, &str, bool, ClientFor) =
+    let (client, provider, client_for, client_base): (Arc<dyn LlmClient>, &str, ClientFor, String) =
         if cli.codex {
             sirbone::ai::set_request_limit(cli.max_concurrent_requests.unwrap_or(0));
             let client_for: ClientFor = Box::new(|m| Arc::new(CodexClient::new(m)));
             (
                 Arc::new(CodexClient::new(&model)),
                 "codex",
-                false,
                 client_for,
+                String::new(),
             )
         } else if let Some(key) = anthropic_key {
             let base = cli
                 .anthropic_base_url
+                .clone()
                 .unwrap_or_else(|| "https://api.anthropic.com".into());
-            let images_ok = cli
-                .vision
-                .unwrap_or_else(|| sirbone::attachments::infer_vision(&base, &model));
             sirbone::ai::set_request_limit(
                 cli.max_concurrent_requests
                     .unwrap_or_else(|| sirbone::ai::default_request_limit(&base)),
             );
             let c = AnthropicClient::new(&base, &key, &model).with_temperature(temperature);
             c.set_thinking_budget(cli.thinking_budget);
+            let client_base = base.clone();
             let client_for: ClientFor = Box::new(move |m| {
                 Arc::new(AnthropicClient::new(&base, &key, m).with_temperature(temperature))
             });
-            (Arc::new(c), "anthropic", images_ok, client_for)
+            (Arc::new(c), "anthropic", client_for, client_base)
         } else if let Some(key) = cli.api_key {
             let base = cli
                 .base_url
+                .clone()
                 .unwrap_or_else(|| "https://api.openai.com/v1".into());
             sirbone::ai::set_request_limit(
                 cli.max_concurrent_requests
@@ -1006,13 +1003,11 @@ async fn main() -> Result<()> {
             // GLM endpoints translate the dial into reasoning_effort; elsewhere
             // the stored budget is inert (never sent, not reported by the client).
             c.set_thinking_budget(cli.thinking_budget);
-            let images_ok = cli
-                .vision
-                .unwrap_or_else(|| sirbone::attachments::infer_vision(&base, &model));
+            let client_base = base.clone();
             let client_for: ClientFor = Box::new(move |m| {
                 Arc::new(OpenAiClient::new(&base, &key, m).with_temperature(temperature))
             });
-            (Arc::new(c), "openai", images_ok, client_for)
+            (Arc::new(c), "openai", client_for, client_base)
         } else if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
             // Interactive onboarding: run the same wizard as `sirbone login`, then
             // re-exec so the freshly written ~/.sirbone/.env is picked up cleanly.
@@ -1055,20 +1050,19 @@ async fn main() -> Result<()> {
         let models = tokio::time::timeout(std::time::Duration::from_secs(20), client.list_models())
             .await
             .context("model listing timed out")??;
-        for model in models {
+        for model in sirbone::config::filter_models(&client_base, models) {
             println!("{model}");
         }
         return Ok(());
     }
-    // Record the endpoint's real vision capability once: every front-end that can
-    // attach an image (TUI Ctrl-V, REPL `/attach`) reads it from here instead of
-    // re-deriving the provider rules.
-    sirbone::attachments::set_vision_supported(images_ok);
-    if !cli.images.is_empty() && !images_ok {
-        eprintln!(
-            "warning: --image may be ignored or hallucinated — the active model ({provider}/{model}) is not known to read images; set SIRBONE_VISION=1 (or --vision) if it does"
-        );
-    }
+    // Whether the model reads images is probed on the live endpoint the first
+    // time one is about to go out (see `vision`); `--vision` skips the probe.
+    // The Codex client drops image blocks, so there is nothing to probe there.
+    sirbone::vision::install(
+        client.clone(),
+        client_base.clone(),
+        if cli.codex { Some(false) } else { cli.vision },
+    );
     // Project instructions follow the AGENTS.md open standard so other harnesses
     // read the same file: AGENTS.md is primary, CLAUDE.md the fallback for repos
     // that only ship that. Neither present means the project isn't initialized.
@@ -1133,7 +1127,7 @@ async fn main() -> Result<()> {
     // must return before any of the one-shot/TUI paths write to it.
     if cli.prompt.first().map(|s| s.as_str()) == Some("acp") {
         let _mcp = register_mcp(&mut tools, mcp_task, true).await;
-        return sirbone::acp::serve(model, client, images_ok, system_prompt, tools).await;
+        return sirbone::acp::serve(model, client, system_prompt, tools).await;
     }
 
     let mut prompt = cli.prompt.join(" ");
@@ -1220,15 +1214,28 @@ async fn main() -> Result<()> {
         // Image paths named in the prompt ride along too (the VS Code composer
         // and a terminal drag & drop both deliver a path, not pixels) — only on
         // a model that reads images, where attaching cannot invite a hallucination.
-        if images_ok {
-            for s in sirbone::attachments::attach_named(&attach_dir, &prompt, &cwd, &mut attached) {
-                eprintln!("warning: image not attached: {s}");
+        let named = !sirbone::attachments::image_paths_in(&prompt, &cwd).is_empty();
+        if named || !attached.is_empty() {
+            match sirbone::vision::supported(&model).await {
+                Ok(true) => {
+                    for s in sirbone::attachments::attach_named(&attach_dir, &prompt, &cwd, &mut attached) {
+                        eprintln!("warning: image not attached: {s}");
+                    }
+                }
+                Ok(false) => {
+                    let w = sirbone::attachments::NO_VISION_WARNING;
+                    if named {
+                        eprintln!("warning: image path in the prompt not attached — {w}");
+                    }
+                    if !attached.is_empty() {
+                        eprintln!("warning: --image sent anyway — {w}");
+                    }
+                }
+                Err(e) => eprintln!(
+                    "warning: could not check whether the model reads images ({e:#}); \
+                     image paths in the prompt not attached"
+                ),
             }
-        } else if !sirbone::attachments::image_paths_in(&prompt, &cwd).is_empty() {
-            eprintln!(
-                "warning: image path in the prompt not attached — the active model is not \
-                 known to read images; set SIRBONE_VISION=1 (or --vision) if it does"
-            );
         }
         let user_msg = Message {
             role: sirbone::Role::User,
@@ -1331,6 +1338,30 @@ async fn main() -> Result<()> {
                 }
             }
         }
+        // Next-prompt suggestion (opt-in `suggestions.enabled`), only for an
+        // interactive front-end (the editor): after `result`, so the turn is
+        // already over and persisted; the front-end may kill us mid-call.
+        if res.is_ok()
+            && stream
+            && cli.input_format == "stream-json"
+            && sirbone::config::prompt_suggestions()
+        {
+            let cancel = CancellationToken::new();
+            if let Some(s) = sirbone::agent::suggest::suggest(
+                Arc::clone(&client),
+                &system_prompt,
+                &messages,
+                &tools,
+                &cancel,
+            )
+            .await
+            {
+                println!(
+                    "{}",
+                    serde_json::json!({ "type": "prompt_suggestion", "suggestion": s })
+                );
+            }
+        }
         return res.map(|_| ());
     }
 
@@ -1354,6 +1385,7 @@ async fn main() -> Result<()> {
     run_repl(
         model,
         client,
+        client_base,
         cwd,
         system_prompt,
         session_path,
@@ -1373,6 +1405,7 @@ async fn main() -> Result<()> {
 async fn run_repl(
     mut model: String,
     client: Arc<dyn LlmClient>,
+    client_base: String,
     cwd: PathBuf,
     system_prompt: String,
     mut session_path: PathBuf,
@@ -1488,7 +1521,7 @@ async fn run_repl(
                     }
                     let handled = match name {
                         "model" => {
-                            repl_model_command(arg, &client, &cwd, &mut model, &mut repl_models).await;
+                            repl_model_command(arg, &client, &cwd, &client_base, &mut model, &mut repl_models).await;
                             true
                         }
                         "attach" | "paste" => {
@@ -1503,10 +1536,8 @@ async fn run_repl(
                             };
                             match res {
                                 Ok(att) => {
+                                    // Whether the model reads it is checked when the turn goes out.
                                     println!("📎 {}", att.describe());
-                                    if !sirbone::attachments::vision_supported() {
-                                        eprintln!("warning: {}", sirbone::attachments::NO_VISION_WARNING);
-                                    }
                                     attached.push(att);
                                 }
                                 Err(e) => eprintln!("{e}"),
@@ -1606,6 +1637,18 @@ async fn run_repl(
                     tools.notes.stop_plan();
                 }
                 let images = std::mem::take(&mut attached);
+                if !images.is_empty() {
+                    match sirbone::vision::supported(&model).await {
+                        Ok(true) => {}
+                        Ok(false) => eprintln!(
+                            "warning: image sent anyway — {}",
+                            sirbone::attachments::NO_VISION_WARNING
+                        ),
+                        Err(e) => eprintln!(
+                            "warning: could not check whether {model} reads images ({e:#})"
+                        ),
+                    }
+                }
                 let content = match sirbone::attachments::user_content(&images, line) {
                     Ok(c) => c,
                     Err(e) => {
@@ -1836,12 +1879,14 @@ async fn repl_model_command(
     arg: &str,
     client: &Arc<dyn LlmClient>,
     cwd: &Path,
+    client_base: &str,
     model: &mut String,
     cached: &mut Vec<String>,
 ) {
     if arg.is_empty() {
         match client.list_models().await {
             Ok(models) if !models.is_empty() => {
+                let models = sirbone::config::filter_models(client_base, models);
                 println!("Models (current: {model}):");
                 for (i, m) in models.iter().enumerate() {
                     let mark = if m == model { "*" } else { " " };

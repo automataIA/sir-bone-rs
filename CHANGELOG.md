@@ -11,6 +11,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Next-prompt suggestion (opt-in).** With `suggestions.enabled` in the
+  config, after each run the agent guesses the user's likely next prompt and
+  shows it as ghost text (TUI) or as the input placeholder (VS Code); Tab
+  accepts it. One extra LLM call per run on the same prefix as the agent's turn
+  (prompt-cache friendly); offered only after two assistant replies; replies
+  that are evaluative, questions, assistant-voiced, multi-sentence or over 12
+  words are dropped. Default off.
+- **Filtered model picker.** Built-in allowlist for z.ai endpoints (a GLM
+  Coding Plan key serves only the GLM-5.x models and silently remaps others),
+  plus `models.allow` / `models.drop` config sections (substring,
+  case-insensitive), applied to `--list-models`, `login` and the REPL `/model`;
+  VS Code adds `sirbone.models.allow` / `sirbone.models.drop` on top.
+- **VS Code skill palette.** Settings has a search box over installed skills
+  (names first, then descriptions, fuzzy fallback) with a per-project switch
+  and the age of each skill file (`3d`, `1w`, `1mo`).
+- **TUI background-job LED.** A blinking `⚙ bg` / `⚙ bg×N` next to the busy
+  spinner while background jobs run.
+
 - **Request queue and rate-limit feedback.** LLM requests from the main agent,
   subagents and the classifier share a process-wide cap
   (`--max-concurrent-requests` / `SIRBONE_MAX_CONCURRENT_REQUESTS`, VS Code
@@ -66,6 +84,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Image support is measured, not guessed from the model name.** The first
+  time an image is about to go out (prompt path, paste, `--image`, ACP), the
+  model is shown two solid-colour squares and must name both colours; the
+  verdict is cached per endpoint + model in `~/.sirbone/vision.json`. Replaces
+  the hardcoded `infer_vision` list, which wrongly refused `glm-5.4`. A probe
+  that cannot run is reported and not cached; `--vision` / `SIRBONE_VISION`
+  still decide without a probe.
+
+- VS Code skill palette search split queries at the letter "s": `/\s+/`
+  inside the webview's template literal reached the browser as `/s+/`.
+
 - **Unit tests no longer adopt the user's orphaned background jobs.** Building
   the tool registry in a binary unit test ran `restore_orphans` on the real
   `~/.sirbone/jobs`: it claimed the user's orphans and, with one still running,
@@ -120,6 +149,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `SIRBONE_VISION=1|0` as override.
 
 ### Changed
+
+- VS Code: the send-button ring for this chat's background jobs now pulses
+  (amber-white, sinusoidal fade) instead of staying steady; keyboard hints are
+  OS-neutral (`Alt+↵`, `Shift+↵`, "paste image" instead of Mac symbols).
 
 - **VS Code extension 0.10.7.** Ships the plan dock and chat card, the send-button
   state ring, subagent job tracking, Esc-to-stop and pending steer bubbles

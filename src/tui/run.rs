@@ -622,6 +622,8 @@ async fn run_loop(
             .await;
         }
 
+        dirty |= poll_suggestion(&mut app).await;
+
         if dirty {
             terminal.draw(|f| app.render(f))?;
             if !app.about_mode {
@@ -864,6 +866,51 @@ async fn finalize_run(
         )
         .await;
     }
+
+    if run_status == "done" && !app.busy && crate::config::prompt_suggestions() {
+        start_suggestion(app, client, system_prompt, messages, registry);
+    }
+}
+
+/// Ask the model, in the background, for the user's likely next prompt; the
+/// event loop picks the result up (see `poll_suggestion`).
+fn start_suggestion(
+    app: &mut App,
+    client: &Arc<dyn LlmClient>,
+    system_prompt: &str,
+    messages: &[Message],
+    registry: &ToolRegistry,
+) {
+    app.drop_suggestion();
+    let ct = CancellationToken::new();
+    let (c, sp, msgs, reg, token) = (
+        Arc::clone(client),
+        system_prompt.to_owned(),
+        messages.to_vec(),
+        registry.clone(),
+        ct.clone(),
+    );
+    let task = tokio::spawn(async move {
+        crate::agent::suggest::suggest(c, &sp, &msgs, &reg, &token).await
+    });
+    app.suggest_task = Some((task, ct));
+}
+
+/// Take a finished suggestion request. The result is shown only if the user is
+/// still idle with an empty input. Returns `true` when the screen must redraw.
+async fn poll_suggestion(app: &mut App) -> bool {
+    if !app.suggest_task.as_ref().is_some_and(|(t, _)| t.is_finished()) {
+        return false;
+    }
+    let Some((task, _)) = app.suggest_task.take() else {
+        return false;
+    };
+    let suggestion = task.await.ok().flatten();
+    if app.busy || !app.input.is_empty() {
+        return false;
+    }
+    app.suggestion = suggestion;
+    app.suggestion.is_some()
 }
 
 // ── key handling ────────────────────────────────────────────────────────────
@@ -1279,6 +1326,13 @@ fn handle_input_key(app: &mut App, key: KeyEvent) -> KeyOutcome {
             let text = take_draft(app);
             app.steering.push(text);
             app.steer_pending += 1;
+        }
+        // Tab on an empty input takes the ghost-text suggestion into the composer.
+        (KeyCode::Tab, KeyModifiers::NONE)
+            if app.focus == Focus::Input && app.input.is_empty() && app.suggestion.is_some() =>
+        {
+            app.input = app.suggestion.take().unwrap_or_default();
+            app.cursor_pos = app.input.chars().count();
         }
         (KeyCode::Tab, _) | (KeyCode::BackTab, _) => {
             app.focus = if app.focus == Focus::Input {
@@ -1766,20 +1820,32 @@ async fn compact_command(
 }
 
 /// Attach the image files `text` names, reporting each one in the chat. Skipped
-/// on a model not known to read images: attaching would invite a hallucinated
-/// description, so the user is told instead.
-fn attach_prompt_paths(
+/// on a model that does not read images (probed on first use, see `vision`):
+/// attaching would invite a hallucinated description, so the user is told
+/// instead. Images already pasted still go out, with the same warning.
+async fn attach_prompt_paths(
     app: &mut App,
     text: &str,
+    model: &str,
     attached: &mut Vec<crate::attachments::Attachment>,
 ) {
     let cwd = std::env::current_dir().unwrap_or_default();
-    if !crate::attachments::vision_supported() {
-        if !crate::attachments::image_paths_in(text, &cwd).is_empty() {
-            app.info_line(
-                "image path in the prompt not attached — the active model is not known to \
-                 read images; set SIRBONE_VISION=1 (or --vision) if it does",
-            );
+    let named = !crate::attachments::image_paths_in(text, &cwd).is_empty();
+    if !named && attached.is_empty() {
+        return;
+    }
+    let reads = crate::vision::supported(model).await;
+    let warning = match &reads {
+        Ok(true) => None,
+        Ok(false) => Some(crate::attachments::NO_VISION_WARNING.to_string()),
+        Err(e) => Some(format!("could not check whether {model} reads images ({e:#})")),
+    };
+    if let Some(w) = warning {
+        if !attached.is_empty() {
+            app.info_line(format!("pasted image sent anyway — {w}"));
+        }
+        if named {
+            app.info_line(format!("image path in the prompt not attached — {w}"));
         }
         return;
     }
@@ -1812,10 +1878,12 @@ async fn dispatch_message(
 ) {
     // A real prompt is going out — seed/roll the estimated quota window.
     app.touch_quota_window();
+    // A stale suggestion must not compete with the new run (z.ai: 2 slots).
+    app.drop_suggestion();
     // Pasted images ride along with this turn and are cleared from the composer.
     let mut attached = std::mem::take(&mut app.attachments);
     // An image path typed or dropped into the prompt is attached as well.
-    attach_prompt_paths(app, &text, &mut attached);
+    attach_prompt_paths(app, &text, model, &mut attached).await;
     let display_text = format!("{}{text}", crate::attachments::pills(&attached));
     // Build the content first: if an attachment vanished, nothing is sent and the
     // draft goes back to the composer instead of a turn without its image.
@@ -2129,6 +2197,25 @@ mod tests {
     }
 
     // ── focus + scroll ──────────────────────────────────────────────────────
+
+    #[test]
+    fn tab_accepts_suggestion_only_into_an_empty_input() {
+        let mut a = app();
+        a.suggestion = Some("run the tests".into());
+        handle_key_event(&mut a, k(KeyCode::Tab));
+        assert_eq!(a.input, "run the tests");
+        assert_eq!(a.cursor_pos, 13);
+        assert!(a.suggestion.is_none());
+        assert!(a.focus == Focus::Input);
+
+        // With a draft typed, Tab keeps its focus-toggle meaning.
+        let mut b = app();
+        b.suggestion = Some("run the tests".into());
+        handle_key_event(&mut b, ch('x'));
+        handle_key_event(&mut b, k(KeyCode::Tab));
+        assert_eq!(b.input, "x");
+        assert!(b.focus == Focus::Output);
+    }
 
     #[test]
     fn tab_toggles_focus() {

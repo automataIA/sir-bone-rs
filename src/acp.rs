@@ -43,7 +43,6 @@ const PROTOCOL_VERSION: i64 = 1;
 struct Deps {
     model: String,
     client: Arc<dyn LlmClient>,
-    images_ok: bool,
     system_prompt: String,
     tools: ToolRegistry,
 }
@@ -100,7 +99,6 @@ impl Conn {
 pub async fn serve(
     model: String,
     client: Arc<dyn LlmClient>,
-    images_ok: bool,
     system_prompt: String,
     tools: ToolRegistry,
 ) -> Result<()> {
@@ -128,7 +126,6 @@ pub async fn serve(
     let deps = Arc::new(Deps {
         model,
         client,
-        images_ok,
         system_prompt,
         tools,
     });
@@ -185,7 +182,9 @@ fn dispatch(
                         "agentInfo": { "name": "sirbone", "version": env!("CARGO_PKG_VERSION") },
                         "agentCapabilities": {
                             "loadSession": true,
-                            "promptCapabilities": { "image": deps.images_ok }
+                            // Probed on the first image (see `vision`), so
+                            // only an explicit `--vision=0` refuses images here.
+                            "promptCapabilities": { "image": crate::vision::declared() != Some(false) }
                         }
                     }),
                 );
@@ -303,7 +302,14 @@ async fn run_prompt(
     };
 
     // Assemble and persist the user message from the prompt content blocks.
-    let content = prompt_to_content(params.get("prompt"), deps.images_ok);
+    let prompt = params.get("prompt");
+    let has_image = prompt
+        .and_then(Value::as_array)
+        .is_some_and(|bs| bs.iter().any(|b| b.get("type").and_then(Value::as_str) == Some("image")));
+    // A model that does not read images (or a probe that could not run) gets
+    // the text only, never an image it would describe from imagination.
+    let images_ok = has_image && crate::vision::supported(&deps.model).await.unwrap_or(false);
+    let content = prompt_to_content(prompt, images_ok);
     let user_msg = Message {
         role: Role::User,
         injected: false,

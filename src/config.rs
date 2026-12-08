@@ -188,11 +188,83 @@ fn auto_wake_from(jobs: Option<&Value>) -> bool {
         .unwrap_or(true)
 }
 
+/// Whether to offer a next-prompt suggestion after each run (`suggestions.enabled`,
+/// default `false`: it is one extra LLM call per run).
+pub fn prompt_suggestions() -> bool {
+    section("suggestions")
+        .and_then(|s| s.get("enabled")?.as_bool())
+        .unwrap_or(false)
+}
+
 /// REPL color theme name (`cli.theme` string: `dark`/`light`/`none`), with the
 /// project file's `cli` section replacing the global one. `SIRBONE_THEME` and
 /// `NO_COLOR` take precedence over this (see `render::ColorTheme::load`).
 pub fn cli_theme() -> Option<String> {
     section("cli")?.get("theme")?.as_str().map(str::to_string)
+}
+
+/// Filter the provider's `/models` list down to the models actually usable.
+/// Two layers, both optional:
+/// 1. Built-in plan allowlists for endpoints that serve a subscription with a
+///    subset of the catalog — z.ai's GLM Coding Plan lists every API model but
+///    only serves GLM-5.4 / GLM-5.3 / GLM-5.3-Flash(/FlashX); off-plan picks are
+///    silently remapped server-side, so hiding them prevents misleading choices.
+/// 2. `models.allow` / `models.drop` string arrays in config (global merged with
+///    project, substring match, case-insensitive): `allow` keeps only matching
+///    ids, `drop` removes matching ids (applied after `allow`).
+///
+/// Unmatched endpoint + no config = list returned untouched.
+pub fn filter_models(base_url: &str, models: Vec<String>) -> Vec<String> {
+    let base = base_url.to_ascii_lowercase();
+    // Known subscription endpoints whose /models over-shares the API catalog.
+    const PLAN_ALLOWLISTS: &[(&str, &[&str])] = &[
+        (
+            "api.z.ai",
+            &["glm-5.4", "glm-5.3", "glm-5.3-flash", "glm-5.3-flashx"],
+        ),
+    ];
+    let plan_allowed: Option<&[&str]> = PLAN_ALLOWLISTS
+        .iter()
+        .find(|(prefix, _)| base.contains(prefix))
+        .map(|(_, allow)| *allow);
+    let cfg = section("models");
+    let allow: Vec<String> = cfg
+        .as_ref()
+        .and_then(|s| s.get("allow"))
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let drop: Vec<String> = cfg
+        .as_ref()
+        .and_then(|s| s.get("drop"))
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let matches = |id: &str, patterns: &[String]| {
+        patterns
+            .iter()
+            .any(|p| id.to_ascii_lowercase().contains(&p.to_ascii_lowercase()))
+    };
+    models
+        .into_iter()
+        .filter(|id| {
+            plan_allowed
+                .map(|allow| allow.iter().any(|a| id.eq_ignore_ascii_case(a)))
+                .unwrap_or(true)
+        })
+        .filter(|id| allow.is_empty() || matches(id, &allow))
+        .filter(|id| !matches(id, &drop))
+        .collect()
 }
 
 /// Skill names enabled for the **current project** (`skills.enabled` array in
@@ -387,6 +459,31 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
             "ANTHROPIC_AUTH_TOKEN=sk-secret\n"
+        );
+    }
+
+    #[test]
+    fn filter_models_applies_plan_allowlist_and_config_layers() {
+        let catalog = vec![
+            "glm-4.5".into(),
+            "glm-4.6".into(),
+            "glm-5.3".into(),
+            "glm-5.3-flash".into(),
+            "glm-5.4".into(),
+        ];
+        // z.ai endpoint: built-in allowlist keeps only the plan models (a Coding
+        // Plan key silently remaps off-plan ids on both /api/coding and /api paths).
+        let filtered = filter_models("https://api.z.ai/api/coding/paas/v4", catalog.clone());
+        assert_eq!(filtered, vec!["glm-5.3", "glm-5.3-flash", "glm-5.4"]);
+        // Standard z.ai path is filtered too: the plan key remaps there as well.
+        assert_eq!(
+            filter_models("https://api.z.ai/api/paas/v4", catalog.clone()),
+            vec!["glm-5.3", "glm-5.3-flash", "glm-5.4"]
+        );
+        // Unknown endpoint without config: untouched.
+        assert_eq!(
+            filter_models("https://api.groq.com/openai/v1", vec!["llama-3".into()]),
+            vec!["llama-3"]
         );
     }
 

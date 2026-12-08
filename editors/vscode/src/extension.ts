@@ -278,7 +278,7 @@ async function setModel() {
   const env = buildEnv(cfg, cfg.get<number>("contextWindow", 200000));
   const extra = cfg.get<string[]>("extraArgs", []);
   try {
-    const models = await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: "Sir Bone: loading models" }, () =>
+    let models = await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: "Sir Bone: loading models" }, () =>
       new Promise<string[]>((resolve, reject) => {
         const child = cp.spawn(resolveBinary(cwd), ["--list-models", ...extra], { cwd, env, stdio: ["ignore", "pipe", "pipe"] });
         let out = "", err = "";
@@ -287,7 +287,16 @@ async function setModel() {
         child.on("error", reject);
         child.on("close", (code) => code === 0 ? resolve(out.split(/\r?\n/).map((s) => s.trim()).filter(Boolean)) : reject(new Error(err.trim() || `exit ${code}`)));
       }));
-    if (!models.length) throw new Error("The provider returned no models.");
+    // Client-side layer on top of sirbone's own filtering (plan allowlists +
+    // config models.allow/drop): `sirbone.models.allow` / `sirbone.models.drop`,
+    // substring match, case-insensitive; `allow` empty = keep everything.
+    const allow = cfg.get<string[]>("models.allow", []).map((s) => s.toLowerCase());
+    const drop = cfg.get<string[]>("models.drop", []).map((s) => s.toLowerCase());
+    models = models.filter((m) => {
+      const id = m.toLowerCase();
+      return (!allow.length || allow.some((a) => id.includes(a))) && !drop.some((d) => id.includes(d));
+    });
+    if (!models.length) throw new Error("The provider returned no models (or every model was filtered out — check sirbone.models.allow/drop).");
     const picked = await vscode.window.showQuickPick(models, { placeHolder: "Select a model for the active provider", ignoreFocusOut: true });
     if (!picked) return;
     await cfg.update("model", picked, vscode.workspace.workspaceFolders ? vscode.ConfigurationTarget.Workspace : vscode.ConfigurationTarget.Global);
@@ -423,7 +432,7 @@ function parseSkillMeta(mdPath: string): { name: string; desc: string } | null {
 // Skill roots in backend precedence order (later wins name collisions): compat before
 // native, project after global. `root` names the winning root for the Settings sections.
 type SkillRoot = "global" | "global-compat" | "project" | "project-compat";
-type Skill = { name: string; desc: string; root: SkillRoot };
+type Skill = { name: string; desc: string; root: SkillRoot; mtimeDays?: number };
 
 function scanSkillDir(dir: string, root: SkillRoot, out: Map<string, Skill>) {
   let entries: fs.Dirent[] = [];
@@ -432,7 +441,14 @@ function scanSkillDir(dir: string, root: SkillRoot, out: Map<string, Skill>) {
     if (!e.isDirectory()) continue;
     for (const f of ["SKILL.md", "skill.md"]) {
       const p = path.join(dir, e.name, f);
-      if (fs.existsSync(p)) { const m = parseSkillMeta(p); if (m) out.set(m.name, { ...m, root }); break; }
+      if (fs.existsSync(p)) {
+        const m = parseSkillMeta(p);
+        if (m) {
+          const mtimeDays = Math.max(0, Math.floor((Date.now() - fs.statSync(p).mtimeMs) / 864e5));
+          out.set(m.name, { ...m, root, mtimeDays });
+        }
+        break;
+      }
     }
   }
 }
@@ -755,8 +771,13 @@ class ChatViewProvider implements vscode.WebviewViewProvider {
   private sessionPath: string | undefined;
   private busy = false;
   private activeChild: cp.ChildProcess | null = null;
+  // A child past its `result`, still computing the next-prompt suggestion.
+  // Killed as soon as the user moves on, so it never competes with a new run.
+  private lingering: cp.ChildProcess | null = null;
   // Temp files for images pasted into the composer, flushed into the next turn.
   private pendingImages: string[] = [];
+  // Label counter for those images; restarts once a turn takes them.
+  private imageSeq = 0;
   readonly jobs = new JobMonitor(
     (session, event, text) => this.wake(session, event, text),
     () => this.postJobs(),
@@ -826,6 +847,10 @@ class ChatViewProvider implements vscode.WebviewViewProvider {
     const refreshMeta = () => this.refreshMeta();
 
     view.webview.onDidReceiveMessage((msg) => {
+      if (msg?.type === "ask" || msg?.type === "open" || msg?.type === "reset") {
+        try { this.lingering?.kill(); } catch { /* already gone */ }
+        this.lingering = null;
+      }
       if (msg?.type === "ready") { refreshMeta(); return; }
       if (msg?.type === "settings")
         return void vscode.commands.executeCommand("workbench.action.openSettings", "@ext:sirbone.sirbone-vscode");
@@ -892,10 +917,16 @@ class ChatViewProvider implements vscode.WebviewViewProvider {
           const file = path.join(dir, String(msg.name ?? "image.png"));
           fs.writeFileSync(file, Buffer.from(String(msg.data ?? ""), "base64"));
           this.pendingImages.push(file);
-          view.webview.postMessage({ type: "attached", label: `image_${this.pendingImages.length}` });
+          view.webview.postMessage({ type: "attached", label: `image_${++this.imageSeq}`, id: file });
         } catch (e: any) {
           view.webview.postMessage({ type: "attachError", text: `attach failed: ${e.message}` });
         }
+        return;
+      }
+      // Pill × in the composer: the user changed their mind about a pasted image.
+      if (msg?.type === "detach") {
+        const i = this.pendingImages.indexOf(String(msg.id));
+        if (i >= 0) fs.rm(path.dirname(this.pendingImages.splice(i, 1)[0]), { recursive: true, force: true }, () => {});
         return;
       }
       // Mid-run input: a steer rides the child's stdin control channel; stop is
@@ -915,9 +946,12 @@ class ChatViewProvider implements vscode.WebviewViewProvider {
       this.busy = true;
       if (!this.sessionPath) this.sessionPath = newSessionPath(cwd);
       const images = msg.automatic ? [] : this.pendingImages.splice(0);
+      if (!this.pendingImages.length) this.imageSeq = 0;
       const sessionPath = this.sessionPath;
       this.activeChild = runTurn(view.webview, cwd, this.sessionPath, text, images, (log, command, origin) => this.jobs.track(log, sessionPath, command, origin), () => {
         this.busy = false;
+        // Released at `result`: the child may still be suggesting the next prompt.
+        if (this.activeChild && this.activeChild.exitCode === null && this.activeChild.signalCode === null) this.lingering = this.activeChild;
         this.activeChild = null;
         this.flushWakes();
       });
@@ -957,6 +991,11 @@ function runTurn(
   const child = cp.spawn(bin, ["-p", "--output-format", "stream-json", "--input-format", "stream-json", "--session", sessionPath, ...imageArgs, ...extra, prompt], { cwd, env });
 
   let sawResult = false;
+  let cancelled = false;
+  // `done` fires once: at `result` (the turn is over; the child may linger to
+  // suggest a next prompt) or at exit, whichever comes first.
+  let finished = false;
+  const finish = () => { if (!finished) { finished = true; done(); } };
   // bash call id (a child's keyed "parent/id") → command; agent call id → description.
   const bashCmds = new Map<string, string | undefined>();
   const agentLabels = new Map<string, string>();
@@ -999,12 +1038,15 @@ function runTurn(
       case "ask": webview.postMessage({ type: "prompt", id: e.id, prompt: e.prompt }); break;
       case "error": webview.postMessage({ type: "error", text: e.text }); break;
       case "steered": webview.postMessage({ type: "steered", text: e.text, interrupted: !!e.interrupted }); break;
-      case "cancelled": webview.postMessage({ type: "cancelled" }); break;
+      case "cancelled": cancelled = true; webview.postMessage({ type: "cancelled" }); break;
       case "result": {
         sawResult = true;
         webview.postMessage({ type: "done", usage: e.usage, ctxPct: pct(Number(e.usage?.peak_context ?? 0)), quota: readQuota() });
+        finish();
         break;
       }
+      // Opt-in (`suggestions.enabled`): the user's likely next prompt, as ghost text.
+      case "prompt_suggestion": if (!cancelled && e.suggestion) webview.postMessage({ type: "suggestion", text: String(e.suggestion) }); break;
     }
   };
 
@@ -1040,7 +1082,7 @@ function runTurn(
       ? `Sir Bone executable not found: ${bin}. Set sirbone.binaryPath to the installed binary.`
       : `Unable to start Sir Bone (${bin}): ${e.message}`;
     webview.postMessage({ type: "error", text });
-    done();
+    finish();
   });
   child.on("close", (code) => {
     // The pasted images were copied into the session store by `--image`; the
@@ -1059,7 +1101,7 @@ function runTurn(
         vscode.window.showErrorMessage("Sir Bone: no API key configured.", "Sign in").then((s) => { if (s === "Sign in") signIn(); });
       }
     }
-    done();
+    finish();
   });
   return child;
 }
@@ -1155,6 +1197,53 @@ function getHtml(webview: vscode.Webview, a: Assets, cspNonce: string): string {
   .set-empty { color: var(--muted); font-size: 11px; padding: 6px 8px; }
   .set-group { color: var(--muted); font-size: 10px; font-weight: 600; padding: 10px 8px 2px; }
   .set-group:first-child { padding-top: 2px; }
+  /* ── Skill palette (proposta B: trigger + command palette) ── */
+  #skill-palette-host { font-size: 12px; }
+  .sp-trigger { display: flex; align-items: center; gap: 8px; width: 100%; min-height: 30px;
+                background: var(--field); border: 1px solid var(--border); border-radius: 4px;
+                padding: 6px 9px; text-align: left; cursor: pointer; }
+  .sp-trigger:hover { border-color: var(--muted); }
+  .sp-trigger svg { width: 13px; height: 13px; flex: none; stroke: var(--muted); }
+  .sp-trigger .sp-t { flex: 1; color: var(--muted); font-size: 12px; text-align: left; }
+  .sp-trigger .sp-c { color: var(--muted); font-size: 10px; }
+  .sp-palette { background: var(--code-bg); border: 1px solid var(--border); border-radius: 6px; margin-top: 6px; }
+  .sp-palette[hidden] { display: none; }
+  .sp-head { padding: 8px 10px 6px; border-bottom: 1px solid var(--border); }
+  .sp-searchrow { display: flex; align-items: center; gap: 6px; background: var(--field);
+                  border: 1px solid var(--border); border-radius: 4px; padding: 4px 8px; }
+  .sp-searchrow:focus-within { border-color: var(--accent); }
+  .sp-searchrow input { flex: 1; border: 0; outline: none; background: transparent; color: var(--fg);
+                        font: inherit; font-size: 12px; padding: 2px 0; }
+  .sp-clear { flex: none; border: 0; background: transparent; color: var(--muted); cursor: pointer; padding: 0 2px; font: inherit; }
+  .sp-clear:hover { color: var(--fg); }
+  .sp-clear[disabled] { opacity: .4; cursor: default; }
+  .sp-caption { display: flex; align-items: center; justify-content: space-between; color: var(--muted);
+                font-size: 10px; margin-top: 6px; }
+  .sp-close { border: 0; background: transparent; color: var(--accent); cursor: pointer; font: inherit; font-size: 10px; padding: 0; }
+  .sp-results { max-height: 300px; overflow-y: auto; scrollbar-width: thin; scrollbar-color: var(--border) transparent; }
+  .sp-skill { display: flex; align-items: center; gap: 8px; width: 100%; padding: 8px 10px; background: transparent;
+              border: 0; border-top: 1px solid color-mix(in srgb, var(--border) 45%, transparent);
+              text-align: left; cursor: pointer; color: var(--fg); font: inherit; }
+  .sp-skill:hover, .sp-skill.sel { background: var(--field); }
+  .sp-skill.sel { box-shadow: inset 2px 0 var(--accent); }
+  .sp-main { flex: 1; min-width: 0; }
+  .sp-namerow { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+  .sp-name { font-weight: 600; font-family: var(--vscode-editor-font-family); font-size: 12px; }
+  .sp-name mark, .sp-desc mark { background: color-mix(in srgb, var(--accent) 30%, transparent); color: inherit; padding: 0 1px; border-radius: 2px; }
+  .sp-age { flex: none; font-size: 10px; color: var(--muted); font-family: monospace; margin-left: 7px; }
+  .sp-age.fresh { color: var(--accent); }
+  .sp-path { flex: none; font-size: 10px; color: var(--muted); font-family: monospace;
+             white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 45%; }
+  .sp-desc { color: var(--muted); font-size: 11px; line-height: 1.4; margin-top: 2px;
+             display: -webkit-box; -webkit-line-clamp: 1; -webkit-box-orient: vertical; overflow: hidden; }
+  .sp-skill:hover .sp-desc { -webkit-line-clamp: unset; }
+  .sp-switch { flex: none; position: relative; width: 24px; height: 13px; border: 1px solid var(--muted);
+               border-radius: 10px; background: var(--field); }
+  .sp-switch::after { content: ''; position: absolute; top: 2px; left: 2px; width: 7px; height: 7px;
+                      border-radius: 50%; background: var(--muted); transition: transform 120ms ease; }
+  .sp-skill[aria-checked="true"] .sp-switch { border-color: var(--accent); background: var(--accent); }
+  .sp-skill[aria-checked="true"] .sp-switch::after { transform: translateX(11px); background: var(--code-bg); }
+  .sp-empty { color: var(--muted); font-size: 11px; padding: 10px; }
 
   #empty { margin: auto; text-align: center; max-width: 320px; overflow-anchor: none;
            display: flex; flex-direction: column; align-items: center; gap: 14px; color: var(--muted); }
@@ -1357,7 +1446,11 @@ function getHtml(webview: vscode.Webview, a: Assets, cspNonce: string): string {
   #composer:focus-within { border-color: var(--accent); }
   #pills { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 6px; }
   .pill { font-size: 11px; padding: 2px 8px; border-radius: 10px;
-          background: var(--field); border: 1px solid var(--border); color: var(--muted); }
+          background: var(--field); border: 1px solid var(--border); color: var(--muted);
+          display: inline-flex; align-items: center; gap: 4px; }
+  .pill-x { border: none; background: transparent; color: inherit; cursor: pointer;
+            padding: 0 2px; font-size: 13px; line-height: 1; }
+  .pill-x:hover { color: var(--vscode-errorForeground); }
   #inp { flex: 1; resize: none; background: transparent; color: var(--vscode-input-foreground);
          border: none; outline: none; font: inherit; font-size: 13px; line-height: 1.5;
          max-height: 140px; padding: 4px 0; }
@@ -1383,7 +1476,12 @@ function getHtml(webview: vscode.Webview, a: Assets, cspNonce: string): string {
   body[data-ring="work"] #send::after { border-color: var(--accent); border-top-color: transparent;
                                         animation: spin .8s linear infinite; }
   body[data-ring="fail"] #send::after { border-color: var(--danger); }
-  body[data-ring="jobs"] #send::after { border-color: color-mix(in srgb, var(--fg) 45%, transparent); }
+  body[data-ring="jobs"] #send::after { border-color: color-mix(in srgb, var(--wait) 55%, var(--fg));
+                                        animation: ringfade 1.6s cubic-bezier(0.37, 0, 0.63, 1) infinite; }
+  /* jobs pulse: true sinusoid opacity 1→0→1, invisible at the trough (no gray base ring). */
+  @keyframes ringfade { 0% { opacity: 1; animation-timing-function: cubic-bezier(0.37, 0, 0.63, 1); }
+                        50% { opacity: 0; animation-timing-function: cubic-bezier(0.37, 0, 0.63, 1); }
+                        100% { opacity: 1; } }
   body[data-ring="plan"] #send::after, body[data-ring="plan"] #send::before {
     border: none;
     -webkit-mask: radial-gradient(farthest-side, transparent calc(100% - 3px), #000 calc(100% - 3px));
@@ -1510,7 +1608,7 @@ function getHtml(webview: vscode.Webview, a: Assets, cspNonce: string): string {
       <div class="set-sec">
         <div class="set-sec-h">Skills <span class="set-hint">applies next run</span></div>
         <div class="set-note">Toggle which installed skills the agent may load in this project.</div>
-        <div id="set-skills" class="set-list"></div>
+        <div id="skill-palette-host"></div>
       </div>
       <div class="set-sec">
         <div class="set-sec-h">MCP servers <span class="set-hint">applies next run</span></div>
@@ -1564,7 +1662,7 @@ function getHtml(webview: vscode.Webview, a: Assets, cspNonce: string): string {
       <div id="pills" hidden></div>
       <div id="queued" hidden><span class="q-label">Queued</span><span class="q-text" id="q-text"></span><button id="q-drop" title="Drop queued message">✕</button></div>
       <div id="composer">
-        <textarea id="inp" rows="1" placeholder="Ask sirbone…   ( / commands · @ files · ⌘V image )"></textarea>
+        <textarea id="inp" rows="1" placeholder="Ask sirbone…   ( / commands · @ files · paste image )"></textarea>
         <button id="send" title="Send (Enter) · while running: stop, or interrupt with the draft">
           <svg class="arrow" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5"/><path d="M5 12l7-7 7 7"/></svg>
           <svg class="stop" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"><path d="M8 8l8 8"/><path d="M16 8l-8 8"/></svg>
@@ -1576,8 +1674,8 @@ function getHtml(webview: vscode.Webview, a: Assets, cspNonce: string): string {
       <span><kbd>@</kbd> files</span>
       <span><kbd>Enter</kbd> send · steer while running</span>
       <span><kbd>Esc</kbd> stop</span>
-      <span><kbd>⌥↵</kbd> queue</span>
-      <span><kbd>⇧↵</kbd> newline</span>
+      <span><kbd>Alt+↵</kbd> queue</span>
+      <span><kbd>Shift+↵</kbd> newline</span>
     </div>
   </div>
 
@@ -2044,8 +2142,9 @@ function getHtml(webview: vscode.Webview, a: Assets, cspNonce: string): string {
   };
   const submit = (raw, wakes = []) => {
     const text = (raw != null ? raw : inp.value).trim();
-    const prompt = [text, ...wakes].filter(Boolean).join('\\n\\n');
+    const prompt = [text + skillHint(text), ...wakes].filter(Boolean).join('\\n\\n');
     if (!prompt || busy.checked) return;
+    setNextPrompt(null);
     if (text) {
       autoScroll = true;
       add('user', text);
@@ -2097,18 +2196,25 @@ function getHtml(webview: vscode.Webview, a: Assets, cspNonce: string): string {
     });
     suggest.hidden = false;
   };
-  const fileToken = () => {
+  // The '@…' or '/…' word the caret sits at the end of, anywhere in the text.
+  // \`start\` is where the word begins, sigil included.
+  const tokenAt = (sigil) => {
     const before = inp.value.slice(0, inp.selectionStart);
-    const m = before.match(/(^|\\s)@(\\S*)$/);
-    return m ? { q: m[2], start: inp.selectionStart - m[2].length } : null;
+    const m = before.match(sigil === '@' ? /(^|\\s)@(\\S*)$/ : /(^|\\s)\\/([^\\s\\/]*)$/);
+    return m ? { q: m[2], start: inp.selectionStart - m[2].length - 1 } : null;
   };
+  const fileToken = () => tokenAt('@');
   const refreshSg = () => {
-    const v = inp.value;
-    if (v.startsWith('/') && !v.includes(' ')) {
+    const st = tokenAt('/');
+    if (st) {
       if (!skills.length) vscode.postMessage({ type: 'skills' });
-      const q = v.slice(1).toLowerCase();
-      const cmds = SLASH.filter((c) => c.cmd.slice(1).startsWith(q));
-      const sk = skills.filter((s) => s.name.toLowerCase().includes(q)).map((s) => ({ cmd: '/' + s.name, desc: s.desc, skill: true, enabled: s.enabled }));
+      const q = st.q.toLowerCase();
+      // Built-in commands act on the whole composer, so only a lone '/word' offers them.
+      const alone = st.start === 0 && inp.value.trim() === '/' + st.q;
+      const cmds = alone ? SLASH.filter((c) => c.cmd.slice(1).startsWith(q)) : [];
+      // Slash menu offers only ENABLED skills: the backend allowlist (skills.enabled)
+      // would reject the rest, so offering them is noise. Enable skills in Settings.
+      const sk = skills.filter((s) => s.enabled && s.name.toLowerCase().includes(q)).map((s) => ({ cmd: '/' + s.name, desc: s.desc, skill: true, enabled: true }));
       return showSg(cmds.concat(sk), 'slash');
     }
     const ft = fileToken();
@@ -2135,19 +2241,26 @@ function getHtml(webview: vscode.Webview, a: Assets, cspNonce: string): string {
   const accept = (i) => {
     const it = sgItems[i]; if (it == null) return;
     if (sgMode === 'slash') {
-      if (it.skill) {
-        inp.value = 'Use the "' + it.cmd.slice(1) + '" skill: ';
-        hideSg(); grow(); inp.focus();
-        const p = inp.value.length; inp.setSelectionRange(p, p);
-        return;
-      }
+      if (it.skill) return replaceToken(tokenAt('/'), it.cmd);
       return runSlash(it.cmd);
     }
-    const ft = fileToken(); if (!ft) return hideSg();
+    replaceToken(fileToken(), '@' + it);
+  };
+  // Swap the word under the caret for the picked item, leaving the rest of the text alone.
+  const replaceToken = (tok, text) => {
+    if (!tok) return hideSg();
     const pos = inp.selectionStart, v = inp.value;
-    inp.value = v.slice(0, ft.start) + it + ' ' + v.slice(pos);
-    const caret = ft.start + it.length + 1;
+    const tail = v.slice(pos).replace(/^\\S*/, '');
+    inp.value = v.slice(0, tok.start) + text + (tail.startsWith(' ') ? '' : ' ') + tail;
+    const caret = tok.start + text.length + 1;
     hideSg(); grow(); inp.focus(); inp.setSelectionRange(caret, caret);
+  };
+  // Inline '/skill' mentions stay as typed for the user; the model gets one
+  // trailing line naming them so it loads each skill's instructions first.
+  const skillHint = (text) => {
+    const names = [...new Set([...text.matchAll(/(?:^|\\s)\\/([^\\s\\/]+)/g)].map((m) => m[1]))]
+      .filter((n) => skills.some((s) => s.name === n && s.enabled));
+    return names.length ? '\\n\\n(Skills requested: ' + names.join(', ') + ' — call load_skill for each before starting.)' : '';
   };
 
   // Image paste. The webview has no clipboard-read API, but a real paste event
@@ -2167,17 +2280,40 @@ function getHtml(webview: vscode.Webview, a: Assets, cspNonce: string): string {
     };
     r.readAsDataURL(file);
   });
-  const addPill = (label) => {
+  const addPill = (label, id) => {
     const p = document.createElement('span');
     p.className = 'pill';
     p.textContent = '📎 ' + label;
+    const x = document.createElement('button');
+    x.className = 'pill-x';
+    x.textContent = '×';
+    x.title = 'Remove image';
+    x.onclick = () => {
+      vscode.postMessage({ type: 'detach', id });
+      p.remove();
+      pills.hidden = !pills.children.length;
+      inp.focus();
+    };
+    p.append(x);
     pills.append(p);
     pills.hidden = false;
   };
   const clearPills = () => { pills.innerHTML = ''; pills.hidden = true; };
 
+  // Next-prompt suggestion: shown as the placeholder of the empty composer; Tab takes it.
+  const basePlaceholder = inp.placeholder;
+  let nextPrompt = null;
+  const setNextPrompt = (t) => {
+    nextPrompt = t || null;
+    inp.placeholder = nextPrompt ? nextPrompt + '   ⇥ Tab' : basePlaceholder;
+  };
   inp.addEventListener('input', () => { grow(); refreshSg(); });
   inp.addEventListener('keydown', (e) => {
+    if (e.key === 'Tab' && !e.shiftKey && nextPrompt && !inp.value && suggest.hidden) {
+      e.preventDefault();
+      inp.value = nextPrompt; setNextPrompt(null); grow();
+      return;
+    }
     if (!suggest.hidden) {
       if (e.key === 'ArrowDown') { e.preventDefault(); sgSel = Math.min(sgSel + 1, sgItems.length - 1); return updateSel(); }
       if (e.key === 'ArrowUp') { e.preventDefault(); sgSel = Math.max(sgSel - 1, 0); return updateSel(); }
@@ -2238,7 +2374,153 @@ function getHtml(webview: vscode.Webview, a: Assets, cspNonce: string): string {
   $('model').addEventListener('click', () => vscode.postMessage({ type: 'setModel' }));
   $('thinking-level').addEventListener('click', () => vscode.postMessage({ type: 'setThinking' }));
   $('perm-mode').addEventListener('click', () => vscode.postMessage({ type: 'setPermMode' }));
+  // Skill palette (proposta B): trigger + inline command palette with fuzzy search.
+  // Match on name and description: name-prefix > word > substring-name > substring-desc
+  // > subsequence (e.g. "ytb" → youtube-knowledge); multi-token AND; score-ranked.
+  const rootPath = (root) => ({ global: '~/.sirbone/skills', 'global-compat': '~/.agents/skills',
+                                project: '.sirbone/skills', 'project-compat': '.agents/skills' })[root] || root;
+  const rangePos = (start, len) => Array.from({ length: len }, (_, i) => start + i);
+  const subseq = (text, q) => {
+    let best = null;
+    for (let start = 0; start <= text.length - q.length; start++) {
+      if (text[start] !== q[0]) continue;
+      const pos = [start];
+      let qi = 1;
+      for (let i = start + 1; i < text.length && qi < q.length; i++)
+        if (text[i] === q[qi]) { pos.push(i); qi++; }
+      if (qi !== q.length) continue;
+      const gap = pos[pos.length - 1] - pos[0] + 1 - q.length;
+      if (!best || gap < best.gap) best = { positions: pos, gap };
+    }
+    return best;
+  };
+  const matchSkill = (s, token) => {
+    const name = s.name.toLowerCase(), desc = (s.desc || '').toLowerCase();
+    if (name.startsWith(token)) return { score: 0, field: 'name', positions: rangePos(0, token.length) };
+    const words = [...name.matchAll(/[a-z0-9]+/g)];
+    const word = words.find((w) => w[0] === token);
+    if (word) return { score: 100, field: 'name', positions: rangePos(word.index, token.length) };
+    const wp = words.find((w) => w[0].startsWith(token));
+    if (wp) return { score: 200, field: 'name', positions: rangePos(wp.index, token.length) };
+    const ni = name.indexOf(token);
+    if (ni !== -1) return { score: 300 + Math.min(ni, 99) / 100, field: 'name', positions: rangePos(ni, token.length) };
+    const di = desc.indexOf(token);
+    if (di !== -1) return { score: 400 + Math.min(di, 99) / 100, field: 'desc', positions: rangePos(di, token.length) };
+    const fz = subseq(name, token);
+    if (fz) return { score: 500 + Math.min(fz.gap, 99), field: 'name', positions: fz.positions };
+    if (token.length >= 3) {
+      const fd = subseq(desc, token);
+      if (fd && fd.gap <= 12) return { score: 700 + Math.min(fd.gap, 99), field: 'desc', positions: fd.positions };
+    }
+    return null;
+  };
+  const escHTML = (v) => String(v).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  const hi = (text, positions) => {
+    let out = '', marked = false;
+    for (let i = 0; i < text.length; i++) {
+      const m = positions.has(i);
+      if (m && !marked) { out += '<mark>'; marked = true; } else if (!m && marked) { out += '</mark>'; marked = false; }
+      out += escHTML(text[i]);
+    }
+    if (marked) out += '</mark>';
+    return out;
+  };
+  let skillPaletteSkills = [];
+  const skillSearch = (query) => {
+    const tokens = query.trim().toLowerCase().split(/\\s+/).filter(Boolean);
+    const results = skillPaletteSkills.map((s) => {
+      const namePos = new Set(), descPos = new Set();
+      let score = 0, ok = true;
+      for (const t of tokens) {
+        const m = matchSkill(s, t);
+        if (!m) { ok = false; break; }
+        score += m.score;
+        const target = m.field === 'name' ? namePos : descPos;
+        m.positions.forEach((p) => target.add(p));
+      }
+      return ok ? { s, score, namePos, descPos } : null;
+    }).filter(Boolean);
+    if (tokens.length) results.sort((a, b) => a.score - b.score || a.s.name.localeCompare(b.s.name));
+    return results;
+  };
+  const spRender = () => {
+    const host = $('sp-results'), q = $('sp-search').value;
+    $('sp-clear').disabled = !q;
+    const results = skillSearch(q);
+    $('sp-count').textContent = tokens_or_counts(q, results);
+    if (!results.length) { host.innerHTML = '<div class="sp-empty">No matching skills.</div>'; return; }
+    host.innerHTML = results.map(({ s, namePos, descPos }) => \`
+      <button class="sp-skill" data-name="\${escHTML(s.name)}" role="switch" aria-checked="\${s.enabled}" title="\${escHTML(s.desc || '')}\${s.mtimeDays != null ? ' · last modified ' + spAgeDate(s.mtimeDays) : ''}">
+        <div class="sp-main">
+          <div class="sp-namerow">
+            <span class="sp-name">\${hi(s.name, namePos)}\${spAge(s)}</span>
+            <span class="sp-path">\${escHTML(rootPath(s.root))}</span>
+          </div>
+          <div class="sp-desc">\${hi(s.desc || '', descPos)}</div>
+        </div>
+        <span class="sp-switch" aria-hidden="true"></span>
+      </button>\`).join('');
+  };
+  // Skill age (proposal 1: inline text after the name; accent when < 7 days old).
+  const spAge = (s) => s.mtimeDays == null ? '' :
+    \`<span class="sp-age\${s.mtimeDays < 7 ? ' fresh' : ''}">\${spAgeStr(s.mtimeDays)}</span>\`;
+  const spAgeStr = (days) => days < 7 ? \`\${days}d\` : days < 30 ? \`\${Math.floor(days / 7)}w\`
+    : days < 365 ? \`\${Math.floor(days / 30)}mo\` : \`\${Math.floor(days / 365)}y\`;
+  const spAgeDate = (days) => new Date(Date.now() - days * 864e5).toISOString().slice(0, 10) + \` (\${days}d ago)\`;
+  const tokens_or_counts = (q, results) => q.trim()
+    ? \`\${results.length} match\${results.length === 1 ? '' : 'es'}\`
+    : \`\${skillPaletteSkills.filter((s) => s.enabled).length}/\${skillPaletteSkills.length} enabled\`;
+  let spBuilt = false;
+  const buildSkillPalette = (skillsList) => {
+    skillPaletteSkills = skillsList;
+    if (!spBuilt) {
+      spBuilt = true;
+      const host = $('skill-palette-host');
+      host.innerHTML = \`
+        <button class="sp-trigger" id="sp-open" aria-expanded="false" aria-controls="sp-palette">
+          <svg viewBox="0 0 24 24" fill="none" stroke-width="1.8" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 4.5 4.5"/></svg>
+          <span class="sp-t">Find or toggle a skill...</span>
+          <span class="sp-c"></span>
+        </button>
+        <div class="sp-palette" id="sp-palette" hidden>
+          <div class="sp-head">
+            <div class="sp-searchrow">
+              <input id="sp-search" placeholder="Search or toggle skills..." autocomplete="off" spellcheck="false">
+              <button class="sp-clear" id="sp-clear" disabled title="Clear search">✕</button>
+            </div>
+            <div class="sp-caption"><span id="sp-count"></span><button class="sp-close" id="sp-close">Done</button></div>
+          </div>
+          <div class="sp-results" id="sp-results"></div>
+        </div>\`;
+      const palette = $('sp-palette'), open = $('sp-open'), search = $('sp-search');
+      const toggle = (show) => {
+        palette.hidden = !show;
+        open.setAttribute('aria-expanded', String(show));
+        if (show) { spRender(); search.focus(); } else { search.value = ''; }
+      };
+      open.addEventListener('click', () => toggle(palette.hidden));
+      $('sp-close').addEventListener('click', () => toggle(false));
+      search.addEventListener('input', spRender);
+      $('sp-clear').addEventListener('click', () => { search.value = ''; spRender(); search.focus(); });
+      search.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape') { e.stopPropagation(); toggle(false); open.focus(); }
+        else if (e.key === 'Enter') {
+          e.preventDefault();
+          const rows = [...host.querySelectorAll('.sp-skill')];
+          if (rows.length && palette.hidden === false) rows[0].click();
+        }
+      });
+      host.addEventListener('click', (e) => {
+        const row = e.target.closest('.sp-skill');
+        if (row) vscode.postMessage({ type: 'toggleSkill', name: row.dataset.name, on: row.getAttribute('aria-checked') !== 'true' });
+      });
+    } else {
+      spRender();
+    }
+    $('sp-open').querySelector('.sp-c').textContent = \`\${skillPaletteSkills.filter((s) => s.enabled).length}/\${skillPaletteSkills.length}\`;
+  };
   const renderConfig = (skillsList, mcp) => {
+    buildSkillPalette(skillsList);
     const build = (host, items, kind, emptyMsg) => {
       host.innerHTML = '';
       if (!items.length) { const e = document.createElement('div'); e.className = 'set-empty'; e.textContent = emptyMsg; host.append(e); return; }
@@ -2253,20 +2535,6 @@ function getHtml(webview: vscode.Webview, a: Assets, cspNonce: string): string {
         host.append(row);
       }
     };
-    const skHost = $('set-skills');
-    const roots = [['global', 'Global — ~/.sirbone/skills'], ['global-compat', 'Global — ~/.agents/skills (compat)'],
-                   ['project', 'Project — .sirbone/skills'], ['project-compat', 'Project — .agents/skills (compat)']];
-    const groups = roots.map(([r, title]) => [title, skillsList.filter((s) => s.root === r)]).filter(([, items]) => items.length);
-    if (!groups.length) build(skHost, [], 'skill', 'No skills installed (~/.sirbone/skills, ~/.agents/skills, .sirbone/skills, .agents/skills).');
-    else {
-      skHost.innerHTML = '';
-      for (const [title, items] of groups) {
-        const h = document.createElement('div'); h.className = 'set-group'; h.textContent = title;
-        const list = document.createElement('div'); list.className = 'set-list';
-        build(list, items, 'skill', '');
-        skHost.append(h, list);
-      }
-    }
     build($('set-mcp'), mcp, 'mcp', 'No MCP servers in ~/.sirbone/mcp.json.');
   };
   addEventListener('keydown', (e) => {
@@ -2451,7 +2719,7 @@ function getHtml(webview: vscode.Webview, a: Assets, cspNonce: string): string {
     else if (m.type === 'job') addJob(m);
     else if (m.type === 'cancelled') { finalizeStream(); add('notice', '↩ stopped', 'steer'); failed = true; syncRing(); }
     else if (m.type === 'notice') add('notice', m.text);
-    else if (m.type === 'attached') addPill(m.label);
+    else if (m.type === 'attached') addPill(m.label, m.id);
     else if (m.type === 'status') { setQuota(m.quota); }
     else if (m.type === 'permMode') { const el = $('perm-mode'); el.textContent = m.mode; el.className = 'model-action ' + m.mode; }
     else if (m.type === 'meta') {
@@ -2487,7 +2755,9 @@ function getHtml(webview: vscode.Webview, a: Assets, cspNonce: string): string {
         histList.append(it);
       }
     }
+    else if (m.type === 'suggestion') { if (!busy.checked) setNextPrompt(m.text); }
     else if (m.type === 'load') {
+      setNextPrompt(null);
       clearChat(); setTitle(m.title);
       for (const ev of m.events) renderRow(ev);
       closeTurnActivity();
@@ -2501,6 +2771,7 @@ function getHtml(webview: vscode.Webview, a: Assets, cspNonce: string): string {
       setQuota(m.quota);
       afterRun(true);
     } else if (m.type === 'cleared') {
+      setNextPrompt(null);
       streamEl = null; streamBuf = ''; streamKind = null;
       clearChat(); setTitle('New chat'); histOverlay.hidden = true;
       failed = false; setBusy(false); stat.textContent = '';

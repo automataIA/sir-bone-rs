@@ -567,16 +567,14 @@ pub fn approved_plan_note(spec: &str) -> String {
 }
 
 #[instrument(skip_all)]
-pub(crate) async fn run_turn(ctx: &mut AgentContext) -> Result<AgentState> {
-    ctx.events.send(AgentEvent::TurnStart).await.ok();
-
-    // Persistent working notes: re-injected every turn as a (non-system, so the
-    // cached system+tools prefix stays warm) user+ack pair right after the system
-    // prompt. Lives in the tool registry, so it survives context compaction.
-    let notes = ctx.tools.notes.get();
-    let note_msgs: Vec<Message> = if notes.trim().is_empty() {
+/// Persistent working notes: re-injected every turn as a (non-system, so the
+/// cached system+tools prefix stays warm) user+ack pair right after the system
+/// prompt. Lives in the tool registry, so it survives context compaction.
+pub(crate) fn note_messages(tools: &crate::tools::ToolRegistry) -> Vec<Message> {
+    let notes = tools.notes.get();
+    if notes.trim().is_empty() {
         Vec::new()
-    } else if ctx.tools.notes.plan_mode() {
+    } else if tools.notes.plan_mode() {
         vec![
             Message::injected(format!(
                 "<task_contract>\n{notes}\n</task_contract>\nUse this persistent contract while completing the task."
@@ -591,7 +589,13 @@ pub(crate) async fn run_turn(ctx: &mut AgentContext) -> Result<AgentState> {
             )),
             Message::assistant("Acknowledged — I'll use and update these notes."),
         ]
-    };
+    }
+}
+
+pub(crate) async fn run_turn(ctx: &mut AgentContext) -> Result<AgentState> {
+    ctx.events.send(AgentEvent::TurnStart).await.ok();
+
+    let note_msgs = note_messages(&ctx.tools);
 
     // Observation masking (opt-in): stub out stale read-only results before the
     // transcript is sent. In-memory only; the session JSONL keeps the originals.
