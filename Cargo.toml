@@ -1,6 +1,6 @@
 [package]
 name = "sir-bone-rs"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 authors = ["carcall <wolvie1986@gmail.com>"]
 description = "Sir Bone — a from-scratch AI coding agent in Rust: streams LLM responses, runs tools (bash, file ops, web fetch), with REPL and TUI modes. Anthropic + OpenAI-compatible providers, prompt caching, extended thinking, MCP."
