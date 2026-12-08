@@ -183,7 +183,7 @@ pub static PREPASS_INPUT_TOKENS: AtomicU64 = AtomicU64::new(0);
 pub static PREPASS_CACHED_TOKENS: AtomicU64 = AtomicU64::new(0);
 pub static PREPASS_OUTPUT_TOKENS: AtomicU64 = AtomicU64::new(0);
 
-const PREPASS: [&AtomicU64; 4] = [
+static PREPASS: [&AtomicU64; 4] = [
     &PREPASS_LLM_CALLS,
     &PREPASS_INPUT_TOKENS,
     &PREPASS_CACHED_TOKENS,
