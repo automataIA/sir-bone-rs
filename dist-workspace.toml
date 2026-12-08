@@ -28,3 +28,8 @@ github-build-setup = "../dist/build-setup.yml"
 # instead of rejecting the edit. Value is a list of generate tasks: "ci" =
 # don't check/regenerate the GitHub Actions workflows.
 allow-dirty = ["ci"]
+
+# GitHub retired the macos-14 image dist 0.32 picks for Apple Silicon by default
+# ("configuration 'macos-14-arm64-us-default' is not supported").
+[dist.github-custom-runners]
+aarch64-apple-darwin = "macos-15"
